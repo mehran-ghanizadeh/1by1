@@ -2,6 +2,8 @@
 
 Fast, lightweight folder-based audio player for **Windows** and **Android**.
 
+Inspired by the classic [1by1](https://mpesch3.de/1by1.html) directory audio player by Martin Pesch.
+
 | Platform | Folder | Stack |
 | --- | --- | --- |
 | Windows | [`1by1Rust/`](1by1Rust/) | Rust + GPUI + rodio + symphonia + rustysynth |
