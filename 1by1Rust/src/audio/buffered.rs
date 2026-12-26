@@ -40,7 +40,9 @@ const EOF_PARK: Duration = Duration::from_millis(100);
 
 struct Ring {
     data: Box<[UnsafeCell<f32>]>,
-    /// Monotonic counters; the slot is index % capacity.
+    /// Power-of-two mask (capacity - 1) so slot lookup is a single bitwise AND instead of integer division.
+    mask: usize,
+    /// Monotonic counters; the slot is index & mask.
     write: AtomicUsize,
     read: AtomicUsize,
 }
@@ -52,9 +54,9 @@ unsafe impl Sync for Ring {}
 
 impl Ring {
     fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(2);
+        let capacity = capacity.max(2).next_power_of_two();
         let data = (0..capacity).map(|_| UnsafeCell::new(0.0)).collect::<Vec<_>>().into_boxed_slice();
-        Self { data, write: AtomicUsize::new(0), read: AtomicUsize::new(0) }
+        Self { data, mask: capacity - 1, write: AtomicUsize::new(0), read: AtomicUsize::new(0) }
     }
 
     fn capacity(&self) -> usize {
@@ -73,7 +75,7 @@ impl Ring {
             return false;
         }
         // SAFETY: slot is free (see Sync impl).
-        unsafe { *self.data[w % self.capacity()].get() = sample };
+        unsafe { *self.data[w & self.mask].get() = sample };
         self.write.store(w.wrapping_add(1), Ordering::Release);
         true
     }
@@ -86,7 +88,7 @@ impl Ring {
             return None;
         }
         // SAFETY: slot holds a published sample (see Sync impl).
-        let v = unsafe { *self.data[r % self.capacity()].get() };
+        let v = unsafe { *self.data[r & self.mask].get() };
         self.read.store(r.wrapping_add(1), Ordering::Release);
         Some(v)
     }
@@ -104,6 +106,9 @@ struct Shared {
     stop: AtomicBool,
     /// Inner source reached its end and the producer has pushed everything.
     eof: AtomicBool,
+    /// True while the producer thread is parked, so the real-time audio callback only calls
+    /// Thread::unpark() when the producer actually needs waking (never 88,200 times/sec).
+    producer_parked: AtomicBool,
     channels: AtomicU32,
     sample_rate: AtomicU32,
     /// Seek handshake: request id, target in microseconds, completed id, error flag.
@@ -115,8 +120,8 @@ struct Shared {
     has_total: AtomicBool,
 }
 
-/// Raises the producer thread above normal priority so background throttling or busy
-/// normal-priority threads cannot starve decoding while overall CPU usage is low.
+/// Raises the producer thread to HIGHEST priority so busy normal-priority apps or UI work
+/// cannot starve audio decoding under moderate/high CPU load.
 #[cfg(windows)]
 fn raise_producer_priority() {
     #[link(name = "kernel32")]
@@ -124,15 +129,56 @@ fn raise_producer_priority() {
         fn GetCurrentThread() -> isize;
         fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     }
-    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
     // SAFETY: plain Win32 calls on the calling thread's pseudo handle; failure is harmless.
     unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
 
 #[cfg(not(windows))]
 fn raise_producer_priority() {}
+
+/// Elevates the real-time cpal/WASAPI audio callback thread once per OS thread using Windows
+/// MMCSS ("Pro Audio") + THREAD_PRIORITY_TIME_CRITICAL so CPU spikes in other apps or UI
+/// rendering cannot preempt the audio output callback.
+#[cfg(windows)]
+fn ensure_audio_callback_priority() {
+    use std::cell::Cell;
+    thread_local! {
+        static BOOSTED: Cell<bool> = const { Cell::new(false) };
+    }
+    BOOSTED.with(|flag| {
+        if flag.get() {
+            return;
+        }
+        flag.set(true);
+        #[link(name = "avrt")]
+        unsafe extern "system" {
+            fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> isize;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+        const PRO_AUDIO: [u16; 10] = [
+            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16,
+            b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+        ];
+        let mut task_index: u32 = 0;
+        // SAFETY: valid NUL-terminated UTF-16 string and valid out pointer; called at most once
+        // per OS audio thread so the MMCSS registration lives for the thread's lifetime.
+        unsafe {
+            let _ = AvSetMmThreadCharacteristicsW(PRO_AUDIO.as_ptr(), &mut task_index);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn ensure_audio_callback_priority() {}
 
 /// Source wrapper that reads ahead on a background thread.
 pub struct BufferedSource<S: Source<Item = f32> + Send + 'static> {
@@ -154,6 +200,10 @@ pub struct BufferedSource<S: Source<Item = f32> + Send + 'static> {
     /// True while the samples handed out are inserted silence (seek, priming or underrun
     /// gap), not audio from the track. Read by the speed/pitch stage placed after this one.
     gap: Arc<AtomicBool>,
+    /// Counts consumed samples to throttle producer wake checks to once every 256 samples.
+    wake_check_counter: u8,
+    /// Ensures audio callback thread priority boost is checked once per BufferedSource.
+    callback_boosted: bool,
     _marker: std::marker::PhantomData<S>,
 }
 
@@ -169,6 +219,7 @@ impl<S: Source<Item = f32> + Send + 'static> BufferedSource<S> {
             ring: Ring::new(capacity),
             stop: AtomicBool::new(false),
             eof: AtomicBool::new(false),
+            producer_parked: AtomicBool::new(false),
             channels: AtomicU32::new(channels.get() as u32),
             sample_rate: AtomicU32::new(sample_rate.get()),
             seek_request: AtomicU64::new(0),
@@ -198,6 +249,8 @@ impl<S: Source<Item = f32> + Send + 'static> BufferedSource<S> {
             priming: false,
             underruns: 0,
             gap: Arc::new(AtomicBool::new(false)),
+            wake_check_counter: 0,
+            callback_boosted: false,
             _marker: std::marker::PhantomData,
         };
         if !spawned {
@@ -295,11 +348,22 @@ fn produce<S: Source<Item = f32>>(inner: &mut S, sh: &Shared) {
             continue;
         }
         if ended {
-            std::thread::park_timeout(EOF_PARK);
+            sh.producer_parked.store(true, Ordering::Release);
+            if !sh.stop.load(Ordering::Acquire) && sh.seek_request.load(Ordering::Acquire) == seen_seek {
+                std::thread::park_timeout(EOF_PARK);
+            }
+            sh.producer_parked.store(false, Ordering::Release);
             continue;
         }
         if sh.ring.len() + CHUNK > sh.ring.capacity() {
-            std::thread::park_timeout(FULL_PARK);
+            sh.producer_parked.store(true, Ordering::Release);
+            if !sh.stop.load(Ordering::Acquire)
+                && sh.seek_request.load(Ordering::Acquire) == seen_seek
+                && sh.ring.len() + CHUNK > sh.ring.capacity()
+            {
+                std::thread::park_timeout(FULL_PARK);
+            }
+            sh.producer_parked.store(false, Ordering::Release);
             continue;
         }
         sh.channels.store(inner.channels().get() as u32, Ordering::Release);
@@ -345,6 +409,10 @@ impl<S: Source<Item = f32> + Send + 'static> Iterator for BufferedSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
+        if !self.callback_boosted {
+            self.callback_boosted = true;
+            ensure_audio_callback_priority();
+        }
         if let Some(id) = self.awaiting_seek {
             if self.shared.seek_done.load(Ordering::Acquire) < id {
                 // Seek still in progress: the producer may be clearing the ring.
@@ -359,7 +427,9 @@ impl<S: Source<Item = f32> + Send + 'static> Iterator for BufferedSource<S> {
         if self.priming {
             let ready = self.shared.ring.len() >= self.prefill || self.shared.eof.load(Ordering::Acquire);
             if !ready {
-                self.wake_producer();
+                if self.shared.producer_parked.load(Ordering::Acquire) {
+                    self.wake_producer();
+                }
                 return self.silence();
             }
             self.priming = false;
@@ -376,7 +446,11 @@ impl<S: Source<Item = f32> + Send + 'static> Iterator for BufferedSource<S> {
             self.gap.store(false, Ordering::Relaxed);
             self.stream_phase = (self.stream_phase + 1) % frame;
             self.out_phase = (self.out_phase + 1) % frame;
-            if self.shared.ring.len() < self.shared.ring.capacity() * 3 / 4 {
+            self.wake_check_counter = self.wake_check_counter.wrapping_add(1);
+            if self.wake_check_counter == 0
+                && self.shared.producer_parked.load(Ordering::Acquire)
+                && self.shared.ring.len() < self.shared.ring.capacity() * 3 / 4
+            {
                 self.wake_producer();
             }
             return Some(v);
@@ -708,5 +782,20 @@ mod tests {
         let start = Instant::now();
         drop(b);
         assert!(start.elapsed() < Duration::from_millis(200), "drop waited for the producer");
+    }
+
+    #[test]
+    fn ring_uses_power_of_two_capacity_and_wraps_cleanly() {
+        let ring = Ring::new(1000);
+        assert!(ring.capacity().is_power_of_two());
+        assert!(ring.capacity() >= 1000);
+        // Push and pop across multiple wrap-arounds.
+        let total = ring.capacity() * 3 + 17;
+        for i in 0..total {
+            assert!(ring.push(i as f32));
+            assert_eq!(ring.pop(), Some(i as f32));
+        }
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.pop(), None);
     }
 }

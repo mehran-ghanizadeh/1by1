@@ -56,11 +56,16 @@ unsafe extern "system" {
     fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn LoadImageW(inst: *mut c_void, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> *mut c_void;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> i32;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn GetDoubleClickTime() -> u32;
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetTickCount64() -> u64;
     fn GetCurrentProcessId() -> u32;
 }
 
@@ -198,7 +203,7 @@ fn apply_always_on_top(hwnd: HWND) {
         if hwnd.0.is_null() || IsIconic(hwnd).as_bool() {
             return;
         }
-        let after = if ALWAYS_ON_TOP.load(Ordering::Relaxed) { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let topmost = FLOATING_MODE.load(Ordering::Relaxed) || ALWAYS_ON_TOP.load(Ordering::Relaxed); let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
@@ -389,6 +394,9 @@ unsafe extern "system" fn taskbar_subclass_proc(
     uid: usize,
     _ref_data: usize,
 ) -> LRESULT {
+    if let Some(res) = handle_floating_subclass_msg(hwnd, msg, wparam, lparam) {
+        return res;
+    }
     let created_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if msg == WM_SIZE {
         let mut was = WAS_MINIMIZED.load(Ordering::Relaxed);
@@ -859,5 +867,871 @@ mod restore_resync_tests {
     fn size_lparam_packs_client_width_and_height() {
         assert_eq!(size_lparam(483, 580), ((580 << 16) | 483) as isize);
         assert_eq!(size_lparam(0x1234, 0x0ABC), ((0x0ABC << 16) | 0x1234) as isize);
+    }
+}
+// ---------------------------------------------------------------- frameless floating cassette window
+
+const WM_NCCALCSIZE: u32 = 0x0083;
+const WM_NCHITTEST: u32 = 0x0084;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
+const SM_CXDOUBLECLK: i32 = 36;
+const SM_CYDOUBLECLK: i32 = 37;
+/// Minimum cursor movement in physical pixels before a press on the floating cassette becomes
+/// a window drag rather than a click.
+const FLOATING_DRAG_THRESHOLD_PX: i32 = 4;
+
+const HTCLIENT: isize = 1;
+const HTLEFT: isize = 10;
+const HTRIGHT: isize = 11;
+const HTTOP: isize = 12;
+const HTTOPLEFT: isize = 13;
+const HTTOPRIGHT: isize = 14;
+const HTBOTTOM: isize = 15;
+const HTBOTTOMLEFT: isize = 16;
+const HTBOTTOMRIGHT: isize = 17;
+
+/// Lock-free flag read on every Win32 message in taskbar_subclass_proc.
+static FLOATING_MODE: AtomicBool = AtomicBool::new(false);
+/// Set by the Win32 subclass when the user double-clicks on the floating cassette body.
+static FLOATING_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn has_floating_exit_request() -> bool {
+    FLOATING_EXIT_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn take_floating_exit_request() -> bool {
+    FLOATING_EXIT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+#[derive(Clone, Copy)]
+struct FloatingResizeDrag {
+    edge: isize,
+    start_x: i32,
+    start_y: i32,
+    start_rect: RECT,
+    min_w: i32,
+    max_w: i32,
+    aspect: f64,
+}
+
+#[derive(Clone, Copy)]
+struct FloatingMoveDrag {
+    start_x: i32,
+    start_y: i32,
+    start_rect: RECT,
+    moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FloatingClickRecord {
+    at_ms: u64,
+    x: i32,
+    y: i32,
+}
+
+fn is_floating_double_click(
+    prev: Option<FloatingClickRecord>,
+    now_ms: u64,
+    x: i32,
+    y: i32,
+    max_dt_ms: u64,
+    max_dx: i32,
+    max_dy: i32,
+) -> bool {
+    let Some(p) = prev else { return false };
+    now_ms.saturating_sub(p.at_ms) <= max_dt_ms
+        && (x - p.x).abs() <= max_dx
+        && (y - p.y).abs() <= max_dy
+}
+
+fn request_floating_exit(hwnd: HWND) {
+    FLOATING_EXIT_REQUESTED.store(true, Ordering::Release);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+struct FloatingWindowState {
+    saved_normal_style: isize,
+    saved_normal_rect: RECT,
+    saved_normal_maximized: bool,
+    last_floating_rect: Option<RECT>,
+    aspect_ratio: f64,
+    min_logical_w: i32,
+    max_logical_w: i32,
+    resize_drag: Option<FloatingResizeDrag>,
+    move_drag: Option<FloatingMoveDrag>,
+    last_body_click: Option<FloatingClickRecord>,
+}
+
+static FLOATING_STATE: Mutex<FloatingWindowState> = Mutex::new(FloatingWindowState {
+    saved_normal_style: 0,
+    saved_normal_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+    saved_normal_maximized: false,
+    last_floating_rect: None,
+    aspect_ratio: 1090.0 / 748.0,
+    min_logical_w: 310,
+    max_logical_w: 1200,
+    resize_drag: None,
+    move_drag: None,
+    last_body_click: None,
+});
+
+fn ensure_window_subclass(hwnd: HWND) {
+    if let Ok(mut tb) = TASKBAR.lock() {
+        if tb.hwnd.is_null() {
+            tb.hwnd = hwnd.0;
+        }
+        if !tb.subclass_installed {
+            let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_subclass_proc), SUBCLASS_ID, 0).as_bool() };
+            if installed {
+                tb.subclass_installed = true;
+            }
+        }
+    }
+}
+
+fn window_dpi_scale(hwnd: HWND) -> f64 {
+    let dpi = unsafe { GetDpiForWindow(hwnd.0) };
+    if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 }
+}
+
+fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            Some(info.rcWork)
+        } else {
+            None
+        }
+    }
+}
+
+fn clamp_rect_to_work_area(mut r: RECT, work: RECT) -> RECT {
+    let w = (r.right - r.left).max(1);
+    let h = (r.bottom - r.top).max(1);
+    if r.left < work.left {
+        r.left = work.left;
+        r.right = r.left + w;
+    }
+    if r.top < work.top {
+        r.top = work.top;
+        r.bottom = r.top + h;
+    }
+    if r.right > work.right {
+        r.right = work.right;
+        r.left = (r.right - w).max(work.left);
+    }
+    if r.bottom > work.bottom {
+        r.bottom = work.bottom;
+        r.top = (r.bottom - h).max(work.top);
+    }
+    r
+}
+
+/// Hit-tests window-relative coordinates against a thin invisible resize rim along the outer
+/// edge of the cassette silhouette, keeping almost the entire cassette body as HTCLIENT (draggable).
+fn floating_hit_test(rx: i32, ry: i32, win_w: i32, win_h: i32, dpi_scale: f64) -> isize {
+    if win_w <= 0 || win_h <= 0 {
+        return HTCLIENT;
+    }
+    let pad_x = (win_w as f64) * (56.0 / 1090.0);
+    let pad_y = (win_h as f64) * (56.0 / 748.0);
+    let rim_in = (5.0 * dpi_scale).clamp(4.0, 8.0);
+    let mx = (pad_x + rim_in).round() as i32;
+    let my = (pad_y + rim_in).round() as i32;
+    let left = rx < mx;
+    let right = rx >= win_w - mx;
+    let top = ry < my;
+    let bottom = ry >= win_h - my;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, _, _, _) => HTLEFT,
+        (_, true, _, _) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ => HTCLIENT,
+    }
+}
+
+/// Computes the new top-left position during a floating cassette move drag.
+fn compute_move_position(start: RECT, dx: i32, dy: i32) -> (i32, i32) {
+    (start.left + dx, start.top + dy)
+}
+
+/// Returns true when a client-pixel point in the floating cassette window falls on an interactive
+/// control (the track seek slider or the 6-button transport bar) and must pass through to GPUI
+/// instead of starting a Win32 window drag.
+fn floating_point_is_interactive(cx: i32, cy: i32, client_w: i32, client_h: i32) -> bool {
+    if client_w <= 0 || client_h <= 0 {
+        return false;
+    }
+    let fitted = crate::ui::cassette::floating_cassette_rect(client_w as f32, client_h as f32);
+    let seek = crate::ui::cassette::floating_seek_rect(fitted);
+    let transport = crate::ui::cassette::floating_transport_rect(fitted);
+    let x = cx as f32;
+    let y = cy as f32;
+    let in_rect = |r: crate::ui::cassette::Rect, pad: f32| {
+        let rx = fitted.x + r.x;
+        let ry = fitted.y + r.y;
+        x >= rx - pad && x <= rx + r.w + pad && y >= ry - pad && y <= ry + r.h + pad
+    };
+    in_rect(seek, 4.0) || in_rect(transport, 2.0)
+}
+
+/// Computes the floating cassette window rectangle when entering floating mode from current_rect:
+/// preserves the current window's position and width (clamped to [min_w, max_w] and monitor work
+/// area) with height locked to the cassette aspect ratio.
+fn compute_floating_entry_rect(
+    current_rect: RECT,
+    aspect: f64,
+    min_w: i32,
+    max_w: i32,
+    work: Option<RECT>,
+) -> RECT {
+    let cur_w = (current_rect.right - current_rect.left).max(1);
+    let mut max_w_eff = max_w.max(min_w);
+    if let Some(w) = work {
+        let max_by_mon_w = (((w.right - w.left) as f64) * 0.92).round() as i32;
+        let max_by_mon_h = ((((w.bottom - w.top) as f64) * 0.92) * aspect).round() as i32;
+        max_w_eff = max_w_eff.min(max_by_mon_w).min(max_by_mon_h).max(min_w);
+    }
+    let target_w = cur_w.clamp(min_w, max_w_eff);
+    let target_h = ((target_w as f64) / aspect).round().max(1.0) as i32;
+    let r = RECT {
+        left: current_rect.left,
+        top: current_rect.top,
+        right: current_rect.left + target_w,
+        bottom: current_rect.top + target_h,
+    };
+    if let Some(w) = work { clamp_rect_to_work_area(r, w) } else { r }
+}
+
+/// Computes the restored normal window rectangle when exiting floating cassette mode:
+/// respects the floating window's current position and width (clamped to normal min width and
+/// monitor work area), adding room for the titlebar and playback controls so the expanded cassette
+/// stays right in place without jumping back to an older location.
+fn compute_floating_exit_rect(floating_rect: RECT, dpi_scale: f64, work: Option<RECT>) -> RECT {
+    let min_w = (380.0 * dpi_scale).round() as i32;
+    let min_h = (320.0 * dpi_scale).round() as i32;
+    let chrome_h = (130.0 * dpi_scale).round() as i32;
+    let cur_w = (floating_rect.right - floating_rect.left).max(1);
+    let cur_h = (floating_rect.bottom - floating_rect.top).max(1);
+    let mut target_w = cur_w.max(min_w);
+    let mut target_h = (cur_h + chrome_h).max(min_h);
+    if let Some(w) = work {
+        let mon_w = (w.right - w.left).max(min_w);
+        let mon_h = (w.bottom - w.top).max(min_h);
+        target_w = target_w.min(mon_w);
+        target_h = target_h.min(mon_h);
+    }
+    let r = RECT {
+        left: floating_rect.left,
+        top: floating_rect.top,
+        right: floating_rect.left + target_w,
+        bottom: floating_rect.top + target_h,
+    };
+    if let Some(w) = work { clamp_rect_to_work_area(r, w) } else { r }
+}
+
+/// Computes the new aspect-ratio-locked window rectangle while dragging any edge or corner.
+fn compute_aspect_resize_rect(
+    edge: isize,
+    start: RECT,
+    dx: i32,
+    dy: i32,
+    aspect: f64,
+    min_w: i32,
+    max_w: i32,
+) -> RECT {
+    let start_w = (start.right - start.left).max(1);
+    let start_h = (start.bottom - start.top).max(1);
+    let max_w = max_w.max(min_w);
+    let clamp_w = |w: f64| (w.round() as i32).clamp(min_w, max_w);
+    let height_for = |w: i32| ((w as f64) / aspect).round().max(1.0) as i32;
+
+    let pick_corner_w = |wx: f64, wy: f64| -> i32 {
+        if (wx - start_w as f64).abs() >= (wy - start_w as f64).abs() {
+            clamp_w(wx)
+        } else {
+            clamp_w(wy)
+        }
+    };
+
+    match edge {
+        HTRIGHT => {
+            let w = clamp_w((start_w + dx) as f64);
+            let h = height_for(w);
+            RECT { left: start.left, top: start.top, right: start.left + w, bottom: start.top + h }
+        }
+        HTLEFT => {
+            let w = clamp_w((start_w - dx) as f64);
+            let h = height_for(w);
+            RECT { left: start.right - w, top: start.top, right: start.right, bottom: start.top + h }
+        }
+        HTBOTTOM => {
+            let w = clamp_w(((start_h + dy) as f64) * aspect);
+            let h = height_for(w);
+            RECT { left: start.left, top: start.top, right: start.left + w, bottom: start.top + h }
+        }
+        HTTOP => {
+            let w = clamp_w(((start_h - dy) as f64) * aspect);
+            let h = height_for(w);
+            RECT { left: start.left, top: start.bottom - h, right: start.left + w, bottom: start.bottom }
+        }
+        HTBOTTOMRIGHT => {
+            let w = pick_corner_w((start_w + dx) as f64, ((start_h + dy) as f64) * aspect);
+            let h = height_for(w);
+            RECT { left: start.left, top: start.top, right: start.left + w, bottom: start.top + h }
+        }
+        HTBOTTOMLEFT => {
+            let w = pick_corner_w((start_w - dx) as f64, ((start_h + dy) as f64) * aspect);
+            let h = height_for(w);
+            RECT { left: start.right - w, top: start.top, right: start.right, bottom: start.top + h }
+        }
+        HTTOPRIGHT => {
+            let w = pick_corner_w((start_w + dx) as f64, ((start_h - dy) as f64) * aspect);
+            let h = height_for(w);
+            RECT { left: start.left, top: start.bottom - h, right: start.left + w, bottom: start.bottom }
+        }
+        HTTOPLEFT => {
+            let w = pick_corner_w((start_w - dx) as f64, ((start_h - dy) as f64) * aspect);
+            let h = height_for(w);
+            RECT { left: start.right - w, top: start.bottom - h, right: start.right, bottom: start.bottom }
+        }
+        _ => start,
+    }
+}
+
+fn handle_floating_subclass_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if !FLOATING_MODE.load(Ordering::Acquire) {
+        return None;
+    }
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, MINMAXINFO};
+
+    match msg {
+        WM_NCCALCSIZE => Some(LRESULT(0)),
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                if let Ok(st) = FLOATING_STATE.lock() {
+                    let scale = window_dpi_scale(hwnd);
+                    let min_w = ((st.min_logical_w as f64) * scale).round() as i32;
+                    let min_h = ((min_w as f64) / st.aspect_ratio).round() as i32;
+                    unsafe {
+                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                        mmi.ptMinTrackSize.x = min_w;
+                        mmi.ptMinTrackSize.y = min_h;
+                    }
+                }
+            }
+            Some(LRESULT(0))
+        }
+        WM_NCHITTEST => {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let scale = window_dpi_scale(hwnd);
+                let hit = floating_hit_test(sx - rect.left, sy - rect.top, rect.right - rect.left, rect.bottom - rect.top, scale);
+                return Some(LRESULT(hit));
+            }
+            Some(LRESULT(HTCLIENT))
+        }
+        WM_LBUTTONDBLCLK => {
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut crect = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut crect) }.is_ok() {
+                let cw = crect.right - crect.left;
+                let ch = crect.bottom - crect.top;
+                if floating_point_is_interactive(cx, cy, cw, ch) {
+                    if let Ok(mut st) = FLOATING_STATE.lock() {
+                        st.last_body_click = None;
+                    }
+                    return None;
+                }
+            }
+            if let Ok(mut st) = FLOATING_STATE.lock() {
+                st.move_drag = None;
+                st.resize_drag = None;
+                st.last_body_click = None;
+            }
+            request_floating_exit(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut crect = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut crect) }.is_ok() {
+                let cw = crect.right - crect.left;
+                let ch = crect.bottom - crect.top;
+                if floating_point_is_interactive(cx, cy, cw, ch) {
+                    if let Ok(mut st) = FLOATING_STATE.lock() {
+                        st.last_body_click = None;
+                    }
+                    // Pass clicks on the seek slider or 6 transport buttons straight to GPUI.
+                    return None;
+                }
+            }
+            let mut pt = POINT::default();
+            let mut rect = RECT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() } {
+                if let Ok(mut st) = FLOATING_STATE.lock() {
+                    st.resize_drag = None;
+                    st.move_drag = Some(FloatingMoveDrag {
+                        start_x: pt.x,
+                        start_y: pt.y,
+                        start_rect: rect,
+                        moved: false,
+                    });
+                }
+                unsafe { SetCapture(hwnd.0) };
+                return Some(LRESULT(0));
+            }
+            None
+        }
+        WM_NCLBUTTONDOWN => {
+            let edge = wparam.0 as isize;
+            if (HTLEFT..=HTBOTTOMRIGHT).contains(&edge) {
+                let mut rect = RECT::default();
+                let mut pt = POINT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() && GetCursorPos(&mut pt).is_ok() } {
+                    let scale = window_dpi_scale(hwnd);
+                    let work = monitor_work_area(hwnd);
+                    if let Ok(mut st) = FLOATING_STATE.lock() {
+                        let min_w = ((st.min_logical_w as f64) * scale).round() as i32;
+                        let mut max_w = ((st.max_logical_w as f64) * scale).round() as i32;
+                        if let Some(w) = work {
+                            let max_by_mon_w = (((w.right - w.left) as f64) * 0.92).round() as i32;
+                            let max_by_mon_h = ((((w.bottom - w.top) as f64) * 0.92) * st.aspect_ratio).round() as i32;
+                            max_w = max_w.min(max_by_mon_w).min(max_by_mon_h).max(min_w);
+                        }
+                        st.move_drag = None;
+                        st.last_body_click = None;
+                        st.resize_drag = Some(FloatingResizeDrag {
+                            edge,
+                            start_x: pt.x,
+                            start_y: pt.y,
+                            start_rect: rect,
+                            min_w,
+                            max_w,
+                            aspect: st.aspect_ratio,
+                        });
+                    }
+                    unsafe { SetCapture(hwnd.0) };
+                    return Some(LRESULT(0));
+                }
+            }
+            None
+        }
+        WM_MOUSEMOVE => {
+            let (move_d, resize_d) = FLOATING_STATE
+                .lock()
+                .map(|st| (st.move_drag, st.resize_drag))
+                .unwrap_or((None, None));
+            if let Some(mut d) = move_d {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    let dx = pt.x - d.start_x;
+                    let dy = pt.y - d.start_y;
+                    if !d.moved
+                        && (dx.abs() >= FLOATING_DRAG_THRESHOLD_PX || dy.abs() >= FLOATING_DRAG_THRESHOLD_PX)
+                    {
+                        d.moved = true;
+                        if let Ok(mut st) = FLOATING_STATE.lock() {
+                            if let Some(cur) = st.move_drag.as_mut() {
+                                cur.moved = true;
+                            }
+                            st.last_body_click = None;
+                        }
+                    }
+                    if d.moved {
+                        let (nx, ny) = compute_move_position(d.start_rect, dx, dy);
+                        unsafe {
+                            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                    }
+                }
+                return Some(LRESULT(0));
+            }
+            if let Some(d) = resize_d {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    let next = compute_aspect_resize_rect(
+                        d.edge,
+                        d.start_rect,
+                        pt.x - d.start_x,
+                        pt.y - d.start_y,
+                        d.aspect,
+                        d.min_w,
+                        d.max_w,
+                    );
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            next.left,
+                            next.top,
+                            next.right - next.left,
+                            next.bottom - next.top,
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                return Some(LRESULT(0));
+            }
+            None
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let (move_d, had_resize) = if let Ok(mut st) = FLOATING_STATE.lock() {
+                (st.move_drag.take(), st.resize_drag.take().is_some())
+            } else {
+                (None, false)
+            };
+            if move_d.is_some() || had_resize {
+                if msg == WM_LBUTTONUP {
+                    unsafe { ReleaseCapture() };
+                }
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                    if let Ok(mut st) = FLOATING_STATE.lock() {
+                        st.last_floating_rect = Some(rect);
+                    }
+                }
+                if msg == WM_LBUTTONUP {
+                    if let Some(d) = move_d {
+                        if !d.moved {
+                            let mut pt = POINT::default();
+                            let _ = unsafe { GetCursorPos(&mut pt) };
+                            let now_ms = unsafe { GetTickCount64() };
+                            let max_dt = {
+                                let v = unsafe { GetDoubleClickTime() } as u64;
+                                if v == 0 { 500 } else { v }
+                            };
+                            let max_dx = (unsafe { GetSystemMetrics(SM_CXDOUBLECLK) } / 2).max(6);
+                            let max_dy = (unsafe { GetSystemMetrics(SM_CYDOUBLECLK) } / 2).max(6);
+                            let exited = if let Ok(mut st) = FLOATING_STATE.lock() {
+                                if is_floating_double_click(st.last_body_click, now_ms, pt.x, pt.y, max_dt, max_dx, max_dy) {
+                                    st.last_body_click = None;
+                                    true
+                                } else {
+                                    st.last_body_click = Some(FloatingClickRecord { at_ms: now_ms, x: pt.x, y: pt.y });
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if exited {
+                                request_floating_exit(hwnd);
+                            }
+                        } else if let Ok(mut st) = FLOATING_STATE.lock() {
+                            st.last_body_click = None;
+                        }
+                    }
+                }
+                return Some(LRESULT(0));
+            }
+            None
+        }
+        WM_EXITSIZEMOVE => {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                if let Ok(mut st) = FLOATING_STATE.lock() {
+                    st.last_floating_rect = Some(rect);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Switches the main window into a frameless, transparent, always-on-top, aspect-locked
+/// resizable floating cassette window. Preserves the normal window bounds and pin-to-top state.
+pub fn enter_floating_cassette(aspect_ratio: f64, default_logical_w: i32, min_logical_w: i32, max_logical_w: i32) {
+    use windows::Win32::Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsZoomed, SW_RESTORE,
+        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetWindowLongPtrW, ShowWindow, WINDOWPLACEMENT,
+        WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
+    };
+    let raw = main_window();
+    if raw.is_null() {
+        return;
+    }
+    let hwnd = HWND(raw);
+    ensure_window_subclass(hwnd);
+
+    let _ = default_logical_w;
+    let was_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    let mut current_rect = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut current_rect) };
+    let mut normal_rect = current_rect;
+    if was_maximized {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+            normal_rect = wp.rcNormalPosition;
+        }
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+
+    let normal_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    let scale = window_dpi_scale(hwnd);
+    let work = monitor_work_area(hwnd);
+    FLOATING_EXIT_REQUESTED.store(false, Ordering::Release);
+
+    let target_rect = {
+        let Ok(mut st) = FLOATING_STATE.lock() else { return };
+        st.saved_normal_style = normal_style;
+        st.saved_normal_rect = normal_rect;
+        st.saved_normal_maximized = was_maximized;
+        st.aspect_ratio = aspect_ratio;
+        st.min_logical_w = min_logical_w;
+        st.max_logical_w = max_logical_w;
+        st.resize_drag = None;
+        st.move_drag = None;
+        st.last_body_click = None;
+
+        let min_w = ((min_logical_w as f64) * scale).round() as i32;
+        let max_w = ((max_logical_w as f64) * scale).round() as i32;
+        compute_floating_entry_rect(current_rect, aspect_ratio, min_w, max_w, work)
+    };
+
+    let strip = WS_THICKFRAME.0 | WS_CAPTION.0 | WS_BORDER.0 | WS_DLGFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+    let new_style = ((normal_style as u32) & !strip) | WS_POPUP.0;
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+        let ncrp = DWMNCRP_DISABLED.0 as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncrp as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &no_border as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+        let no_round = DWMWCP_DONOTROUND.0 as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+    }
+
+    FLOATING_MODE.store(true, Ordering::Release);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            target_rect.left,
+            target_rect.top,
+            target_rect.right - target_rect.left,
+            target_rect.bottom - target_rect.top,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Restores the normal framed window at the floating cassette's current position and size
+/// (plus room for the titlebar and playback controls) and restores the user's saved always-on-top setting.
+pub fn exit_floating_cassette() {
+    use windows::Win32::Graphics::Dwm::{
+        DWMNCRP_USEWINDOWSTYLE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DEFAULT, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowRect, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetWindowLongPtrW,
+    };
+    let raw = main_window();
+    if raw.is_null() {
+        FLOATING_MODE.store(false, Ordering::Release);
+        return;
+    }
+    let hwnd = HWND(raw);
+    let scale = window_dpi_scale(hwnd);
+    let work = monitor_work_area(hwnd);
+
+    FLOATING_EXIT_REQUESTED.store(false, Ordering::Release);
+    let (normal_style, exit_rect) = {
+        let Ok(mut st) = FLOATING_STATE.lock() else { return };
+        let had_capture = st.resize_drag.take().is_some() || st.move_drag.take().is_some();
+        st.last_body_click = None;
+        if had_capture {
+            unsafe { ReleaseCapture() };
+        }
+        let mut cur = RECT::default();
+        let rect = if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok() {
+            st.last_floating_rect = Some(cur);
+            compute_floating_exit_rect(cur, scale, work)
+        } else {
+            st.saved_normal_rect
+        };
+        (st.saved_normal_style, rect)
+    };
+
+    FLOATING_MODE.store(false, Ordering::Release);
+
+    let z_after = if ALWAYS_ON_TOP.load(Ordering::Relaxed) { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        if normal_style != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, normal_style);
+        }
+        let ncrp = DWMNCRP_USEWINDOWSTYLE.0 as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncrp as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+        let round = DWMWCP_DEFAULT.0 as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(z_after),
+            exit_rect.left,
+            exit_rect.top,
+            (exit_rect.right - exit_rect.left).max(340),
+            (exit_rect.bottom - exit_rect.top).max(320),
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+mod floating_window_tests {
+    use super::*;
+
+    #[test]
+    fn floating_hit_test_detects_all_edges_corners_and_keeps_cassette_body_draggable() {
+        let w = 512;
+        let h = 351;
+        assert_eq!(floating_hit_test(5, 5, w, h, 1.0), HTTOPLEFT);
+        assert_eq!(floating_hit_test(w - 5, 5, w, h, 1.0), HTTOPRIGHT);
+        assert_eq!(floating_hit_test(5, h - 5, w, h, 1.0), HTBOTTOMLEFT);
+        assert_eq!(floating_hit_test(w - 5, h - 5, w, h, 1.0), HTBOTTOMRIGHT);
+        assert_eq!(floating_hit_test(5, h / 2, w, h, 1.0), HTLEFT);
+        assert_eq!(floating_hit_test(w - 5, h / 2, w, h, 1.0), HTRIGHT);
+        assert_eq!(floating_hit_test(w / 2, 5, w, h, 1.0), HTTOP);
+        assert_eq!(floating_hit_test(w / 2, h - 5, w, h, 1.0), HTBOTTOM);
+        // Almost the entire cassette body (including near the outer screws, label, centre, and bottom)
+        // is HTCLIENT so it can be dragged freely.
+        assert_eq!(floating_hit_test(40, 40, w, h, 1.0), HTCLIENT);
+        assert_eq!(floating_hit_test(w - 40, h - 40, w, h, 1.0), HTCLIENT);
+        assert_eq!(floating_hit_test(w / 2, h / 2, w, h, 1.0), HTCLIENT);
+        assert_eq!(floating_hit_test(w / 2, (h as f64 * 0.62) as i32, w, h, 1.0), HTCLIENT);
+        assert_eq!(floating_hit_test(w / 2, (h as f64 * 0.74) as i32, w, h, 1.0), HTCLIENT);
+    }
+
+    #[test]
+    fn compute_move_position_tracks_cursor_delta() {
+        let start = RECT { left: 300, top: 200, right: 812, bottom: 551 };
+        assert_eq!(compute_move_position(start, 45, -30), (345, 170));
+        assert_eq!(compute_move_position(start, -120, 80), (180, 280));
+    }
+
+    #[test]
+    fn aspect_resize_locks_ratio_and_anchors_opposite_edges() {
+        let aspect = 1090.0 / 748.0;
+        let start = RECT { left: 200, top: 150, right: 712, bottom: 501 };
+
+        let br = compute_aspect_resize_rect(HTBOTTOMRIGHT, start, 100, 10, aspect, 310, 1200);
+        assert_eq!(br.left, start.left);
+        assert_eq!(br.top, start.top);
+        assert_eq!(br.right - br.left, 612);
+        assert!((((br.right - br.left) as f64 / (br.bottom - br.top) as f64) - aspect).abs() < 0.01);
+
+        let tl = compute_aspect_resize_rect(HTTOPLEFT, start, -80, -10, aspect, 310, 1200);
+        assert_eq!(tl.right, start.right);
+        assert_eq!(tl.bottom, start.bottom);
+        assert_eq!(tl.right - tl.left, 592);
+
+        let clamped_min = compute_aspect_resize_rect(HTRIGHT, start, -500, 0, aspect, 310, 1200);
+        assert_eq!(clamped_min.right - clamped_min.left, 310);
+
+        let clamped_max = compute_aspect_resize_rect(HTRIGHT, start, 2000, 0, aspect, 310, 1200);
+        assert_eq!(clamped_max.right - clamped_max.left, 1200);
+    }
+
+    #[test]
+    fn floating_interactive_exclusion_separates_controls_from_draggable_body() {
+        let w = 600;
+        let h = (600.0_f64 / (1090.0 / 748.0)).round() as i32;
+        let fitted = crate::ui::cassette::floating_cassette_rect(w as f32, h as f32);
+        let seek = crate::ui::cassette::floating_seek_rect(fitted);
+        let transport = crate::ui::cassette::floating_transport_rect(fitted);
+
+        // Centres of seek slider and transport bar must pass through to GPUI.
+        let seek_cx = (fitted.x + seek.x + seek.w * 0.5).round() as i32;
+        let seek_cy = (fitted.y + seek.y + seek.h * 0.5).round() as i32;
+        assert!(floating_point_is_interactive(seek_cx, seek_cy, w, h));
+
+        let tr_cx = (fitted.x + transport.x + transport.w * 0.5).round() as i32;
+        let tr_cy = (fitted.y + transport.y + transport.h * 0.5).round() as i32;
+        assert!(floating_point_is_interactive(tr_cx, tr_cy, w, h));
+
+        // Cassette shell top, label/reels centre, and bottom corners must be draggable.
+        assert!(!floating_point_is_interactive(w / 2, (fitted.y + 20.0) as i32, w, h));
+        assert!(!floating_point_is_interactive(w / 2, (fitted.y + fitted.h * 0.35) as i32, w, h));
+        assert!(!floating_point_is_interactive((fitted.x + 25.0) as i32, (fitted.y + fitted.h - 25.0) as i32, w, h));
+    }
+
+    #[test]
+    fn floating_entry_rect_keeps_current_position_and_width() {
+        let aspect = 1090.0 / 748.0;
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let current = RECT { left: 420, top: 180, right: 1080, bottom: 860 };
+        let entry = compute_floating_entry_rect(current, aspect, 310, 1200, Some(work));
+        assert_eq!(entry.left, 420);
+        assert_eq!(entry.top, 180);
+        assert_eq!(entry.right - entry.left, 660);
+        let expected_h = (660.0 / aspect).round() as i32;
+        assert_eq!(entry.bottom - entry.top, expected_h);
+
+        // Maximized window with negative invisible border clamps cleanly into monitor work area & max_w.
+        let max_win = RECT { left: -8, top: -8, right: 1928, bottom: 1048 };
+        let entry_max = compute_floating_entry_rect(max_win, aspect, 310, 1200, Some(work));
+        assert_eq!(entry_max.left, 0);
+        assert_eq!(entry_max.top, 0);
+        assert_eq!(entry_max.right - entry_max.left, 1200);
+    }
+
+    #[test]
+    fn floating_double_click_requires_two_close_timely_clicks() {
+        assert!(!is_floating_double_click(None, 1000, 200, 150, 500, 6, 6));
+        let first = Some(FloatingClickRecord { at_ms: 1000, x: 200, y: 150 });
+        // Second click within time & distance thresholds -> double click.
+        assert!(is_floating_double_click(first, 1250, 204, 146, 500, 6, 6));
+        // Too slow -> not a double click.
+        assert!(!is_floating_double_click(first, 1600, 200, 150, 500, 6, 6));
+        // Too far away -> not a double click.
+        assert!(!is_floating_double_click(first, 1150, 220, 150, 500, 6, 6));
+        assert!(!is_floating_double_click(first, 1150, 200, 170, 500, 6, 6));
+    }
+
+    #[test]
+    fn floating_exit_rect_respects_current_position_and_size() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let floating = RECT { left: 700, top: 240, right: 1300, bottom: 652 }; // 600x412
+        let exit = compute_floating_exit_rect(floating, 1.0, Some(work));
+        assert_eq!(exit.left, 700);
+        assert_eq!(exit.top, 240);
+        assert_eq!(exit.right - exit.left, 600);
+        assert_eq!(exit.bottom - exit.top, 542); // 412 + 130 chrome
+
+        // Very small floating width clamps up to normal min width (380) and stays in work area.
+        let tiny_near_edge = RECT { left: 1650, top: 820, right: 1960, bottom: 1033 }; // 310x213
+        let exit_clamped = compute_floating_exit_rect(tiny_near_edge, 1.0, Some(work));
+        assert_eq!(exit_clamped.right - exit_clamped.left, 380);
+        assert!(exit_clamped.right <= work.right);
+        assert!(exit_clamped.bottom <= work.bottom);
     }
 }

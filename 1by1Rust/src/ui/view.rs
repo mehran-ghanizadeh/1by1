@@ -90,6 +90,8 @@ pub struct PlayerView {
     cassette_overlay_mini: Option<std::sync::Arc<gpui::RenderImage>>,
     /// The cassette is expanded to fill the window width above the seek slider.
     cassette_expanded: bool,
+    /// True when the window is in frameless, transparent, always-on-top floating cassette mode.
+    floating_cassette: bool,
     /// Bounds of the expanded cassette area (content box), measured during prepaint.
     cassette_area_bounds: Rc<Cell<Bounds<Pixels>>>,
     context_menu: Option<ContextMenu>,
@@ -210,7 +212,7 @@ impl PlayerView {
                         this.state.apply_media_command(cmd);
                     }
                     let ticked = this.state.tick();
-                    if had_cmds || ticked {
+                    if had_cmds || ticked || platform::has_floating_exit_request() {
                         this.sync_platform_media();
                         cx.notify();
                     } else if this.state.is_separating() {
@@ -267,6 +269,7 @@ impl PlayerView {
             cassette_overlay_key: None,
             cassette_overlay_mini: None,
             cassette_expanded: false,
+            floating_cassette: false,
             cassette_area_bounds: Rc::new(Cell::new(Bounds::default())),
             context_menu: None,
             prompt: None,
@@ -410,7 +413,7 @@ impl PlayerView {
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         if self.prompt.is_some() {
             self.on_prompt_key(ev, cx);
@@ -424,14 +427,22 @@ impl PlayerView {
             return;
         }
         if self.context_menu.is_some() {
-            if key == "escape" {
+            if self.floating_cassette && key == "escape" {
+            self.exit_floating_cassette(window, cx);
+            return;
+        }
+        if key == "escape" {
                 self.context_menu = None;
                 cx.notify();
             }
             return;
         }
         if self.eq_open {
-            if key == "escape" {
+            if self.floating_cassette && key == "escape" {
+            self.exit_floating_cassette(window, cx);
+            return;
+        }
+        if key == "escape" {
                 if self.eq_preset_menu_open {
                     self.eq_preset_menu_open = false;
                 } else {
@@ -442,7 +453,11 @@ impl PlayerView {
             return;
         }
         if self.settings_open {
-            if key == "escape" {
+            if self.floating_cassette && key == "escape" {
+            self.exit_floating_cassette(window, cx);
+            return;
+        }
+        if key == "escape" {
                 if self.open_font_dropdown.is_some() {
                     self.open_font_dropdown = None;
                 } else {
@@ -450,6 +465,10 @@ impl PlayerView {
                 }
                 cx.notify();
             }
+            return;
+        }
+        if self.floating_cassette && key == "escape" {
+            self.exit_floating_cassette(window, cx);
             return;
         }
         if key == "escape" {
@@ -2476,6 +2495,34 @@ impl PlayerView {
         };
 
 
+        // Independent button to enter frameless floating cassette-only mode.
+        let float_theme = t;
+        let float_tip: SharedString = "Floating cassette".into();
+        let floating_btn = div()
+            .id("titlebar-floating-cassette")
+            .w(px(34.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| s.bg(t.hover))
+            .occlude()
+            .tooltip(move |_, cx| {
+                let text = float_tip.clone();
+                cx.new(|_| TitlebarTooltip { text, theme: float_theme }).into()
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.enter_floating_cassette(window, cx);
+            }))
+            .child(
+                svg()
+                    .path(icon_path::CASSETTE)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(t.fg),
+            );
+
         // Pin to top (always on top): two-state toggle. Off = outline pin in the normal
         // titlebar colour; on = filled pin in the accent colour on a subtle accent tint.
         let pinned = self.state.always_on_top;
@@ -2549,6 +2596,7 @@ impl PlayerView {
                     .flex_row()
                     .h_full()
                     .flex_shrink_0()
+                    .child(floating_btn)
                     .child(pin_btn)
                     .child(caption_btn("titlebar-min", icon_path::WIN_MIN, WindowControlArea::Min, false))
                     .child(caption_btn(
@@ -3749,6 +3797,363 @@ impl PlayerView {
             .child(stage)
     }
 
+    fn enter_floating_cassette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.floating_cassette {
+            return;
+        }
+        use crate::ui::cassette as cas;
+        self.settings_open = false;
+        self.eq_open = false;
+        self.eq_preset_menu_open = false;
+        self.open_font_dropdown = None;
+        self.context_menu = None;
+        self.details = None;
+        self.prompt = None;
+        self.dragging = None;
+        self.floating_cassette = true;
+        self.border_applied = None;
+        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+        platform::enter_floating_cassette(
+            cas::FLOATING_ASPECT as f64,
+            cas::FLOATING_DEFAULT_W,
+            cas::FLOATING_MIN_W,
+            cas::FLOATING_MAX_W,
+        );
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn exit_floating_cassette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.floating_cassette {
+            return;
+        }
+        self.floating_cassette = false;
+        self.dragging = None;
+        self.cassette_expanded = true;
+        self.cassette_area_bounds.set(Bounds::default());
+        self.border_applied = None;
+        window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+        platform::exit_floating_cassette();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Frameless, transparent, always-on-top floating cassette-only view with proportional
+    /// seek slider on the lower label band and transport controls on the bottom trapezoid.
+    #[allow(clippy::too_many_arguments)]
+    fn render_floating_cassette(
+        &self,
+        window: &Window,
+        ui_font: gpui::Font,
+        seek_fraction: f32,
+        status: PlaybackStatus,
+        repeat: RepeatMode,
+        repeat_icon: &'static str,
+        shuffle: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::ui::cassette as cas;
+        let vp = window.viewport_size();
+        let win_w: f32 = vp.width.into();
+        let win_h: f32 = vp.height.into();
+        let fitted = cas::floating_cassette_rect(win_w, win_h);
+        let image = self.cassette.current_image();
+
+        let label_text = self.state.now_playing_path().and_then(|p| {
+            let tags = self.now_tags.as_ref().filter(|tg| tg.path == p);
+            cas::label_lines(
+                Some(p),
+                tags.and_then(|t| t.info.title.as_deref()),
+                tags.and_then(|t| t.info.artist.as_deref()),
+            )
+        });
+        let label_cover = self
+            .state
+            .now_playing_path()
+            .and_then(|p| self.now_tags.as_ref().filter(|tg| tg.path == p))
+            .and_then(|t| t.cover.clone())
+            .filter(|_| label_text.is_some());
+
+        let mut stage = div().relative().size_full().overflow_hidden();
+
+        if fitted.w > 0.0 {
+            let mut cassette_box = div()
+                .absolute()
+                .left(px(fitted.x))
+                .top(px(fitted.y))
+                .w(px(fitted.w))
+                .h(px(fitted.h));
+
+            // Soft silhouette drop shadow behind the cassette.
+            if let Some(shadow) = self.cassette.art.as_ref().map(|a| a.shadow_image()) {
+                let pad_x = fitted.w * cas::SHADOW_PAD / cas::SRC_SIZE.0;
+                let pad_y = fitted.h * cas::SHADOW_PAD / cas::SRC_SIZE.1;
+                cassette_box = cassette_box.child(
+                    img(shadow)
+                        .absolute()
+                        .left(px(-pad_x))
+                        .top(px(-pad_y))
+                        .w(px(fitted.w + 2.0 * pad_x))
+                        .h(px(fitted.h + 2.0 * pad_y))
+                        .object_fit(gpui::ObjectFit::Fill),
+                );
+            }
+            if let Some(image) = image {
+                cassette_box = cassette_box.child(
+                    img(image)
+                        .id("cassette-floating-image")
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Fill),
+                );
+            }
+            if let Some(ov) = self.cassette_overlay.clone() {
+                cassette_box = cassette_box.child(cassette_overlay_canvas(ov));
+            }
+            // Cover art thumbnail + 2-line label text on the cream band.
+            if let Some((line1, line2)) = label_text {
+                let ink = rgb(0x1E1B2E);
+                let has_cover = label_cover.is_some();
+                if let Some(cover) = label_cover {
+                    let cr = cas::label_cover_rect(fitted);
+                    let radius = px(cas::label_cover_radius_px(fitted.h));
+                    cassette_box = cassette_box.child(
+                        div()
+                            .absolute()
+                            .left(px(cr.x - fitted.x))
+                            .top(px(cr.y - fitted.y))
+                            .w(px(cr.w))
+                            .h(px(cr.h))
+                            .rounded(radius)
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(hsla(30.0 / 360.0, 0.25, 0.35, 0.45))
+                            .child(img(cover).size_full().rounded(radius).object_fit(gpui::ObjectFit::Cover)),
+                    );
+                }
+                for (ix, text) in [line1, line2].into_iter().enumerate() {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let r = cas::label_line_rect_for(fitted, ix, has_cover);
+                    let font_px = cas::label_font_px(fitted.h, ix);
+                    let mut line = div()
+                        .absolute()
+                        .left(px(r.x - fitted.x))
+                        .top(px(r.y - fitted.y))
+                        .w(px(r.w))
+                        .h(px(r.h))
+                        .flex()
+                        .items_end()
+                        .overflow_hidden()
+                        .text_size(px(font_px))
+                        .line_height(px(font_px * 1.25))
+                        .text_color(ink)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(text),
+                        );
+                    line = if has_cover { line.justify_start() } else { line.justify_center() };
+                    if ix == 0 {
+                        line = line.font_weight(FontWeight::SEMIBOLD).opacity(0.90);
+                    } else {
+                        line = line.opacity(0.78);
+                    }
+                    cassette_box = cassette_box.child(line);
+                }
+            }
+
+            // Red-line zone: proportional track seek slider on the lower coloured label band.
+            let sr = cas::floating_seek_rect(fitted);
+            let frac = seek_fraction.clamp(0.0, 1.0);
+            let thumb_px = (fitted.h * 20.0 / cas::SRC_SIZE.1).clamp(7.0, 22.0);
+            let track_h = (fitted.h * 7.5 / cas::SRC_SIZE.1).clamp(2.5, 9.0);
+            let seek_bounds = self.seek_bounds.clone();
+            let seek_ink = rgb(0x1E1B2E);
+            let seek_bar = div()
+                .id("floating-seek")
+                .absolute()
+                .left(px(sr.x))
+                .top(px(sr.y))
+                .w(px(sr.w))
+                .h(px(sr.h))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .child(
+                    canvas(move |b, _, _| seek_bounds.set(b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(thumb_px * 0.5))
+                        .right(px(thumb_px * 0.5))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(track_h))
+                                .rounded_full()
+                                .bg(seek_ink.opacity(0.28))
+                                .child(div().h_full().rounded_full().bg(seek_ink.opacity(0.88)).w(relative(frac))),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px((sr.h - thumb_px) * 0.5))
+                                .left(relative(frac))
+                                .ml(px(-thumb_px * 0.5))
+                                .w(px(thumb_px))
+                                .h(px(thumb_px))
+                                .rounded_full()
+                                .bg(seek_ink),
+                        ),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        this.dragging = Some(Slider::Seek);
+                        this.apply_drag(Slider::Seek, ev.position, false);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                        if let Some(s) = this.dragging.take() {
+                            this.apply_drag(s, ev.position, true);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                );
+            cassette_box = cassette_box.child(seek_bar);
+
+            // Blue-line zone: proportional transport controls on the upper ribbed bottom trapezoid
+            // (no volume slider). Adaptive contrast for all 8 cassette shell colours.
+            let tr = cas::floating_transport_rect(fitted);
+            let pal = cas::floating_controls_palette(self.cassette.current_shell());
+            let icon_color = rgb(pal.icon_rgb);
+            let active_color = rgb(pal.active_rgb);
+            let pill_bg = gpui::Rgba { r: pal.pill_rgba.0, g: pal.pill_rgba.1, b: pal.pill_rgba.2, a: pal.pill_rgba.3 };
+            let hover_bg = gpui::Rgba { r: pal.hover_rgba.0, g: pal.hover_rgba.1, b: pal.hover_rgba.2, a: pal.hover_rgba.3 };
+            let btn_h = (tr.h * 0.84).max(14.0);
+            let btn_w = (btn_h * 1.22).max(16.0);
+            let icon_sz = (tr.h * 0.46).clamp(8.0, 32.0);
+            let play_sz = (icon_sz * 1.16).clamp(9.0, 36.0);
+            let pill_r = (tr.h * 0.36).max(4.0);
+            let btn_r = (btn_h * 0.28).max(3.0);
+            let dot_w = (icon_sz * 0.58).max(4.0);
+            let dot_h = (tr.h * 0.065).clamp(1.5, 3.5);
+
+            let make_btn = |id: &'static str,
+                            path: &'static str,
+                            sz: f32,
+                            active: bool,
+                            cx: &mut Context<Self>,
+                            action: fn(&mut PlayerView)| {
+                let col = if active { active_color } else { icon_color };
+                div()
+                    .id(id)
+                    .w(px(btn_w))
+                    .h(px(btn_h))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(btn_r))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(svg().path(path).size(px(sz)).flex_shrink_0().text_color(col))
+                    .when(active, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .bottom(px(btn_h * 0.08))
+                                .w(px(dot_w))
+                                .h(px(dot_h))
+                                .rounded_full()
+                                .bg(active_color.opacity(0.9)),
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            action(this);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            };
+
+            let play_icon = if status == PlaybackStatus::Playing { icon_path::PAUSE } else { icon_path::PLAY };
+            let transport_row = div()
+                .id("floating-transport")
+                .absolute()
+                .left(px(tr.x))
+                .top(px(tr.y))
+                .w(px(tr.w))
+                .h(px(tr.h))
+                .px(px(tr.w * 0.03))
+                .rounded(px(pill_r))
+                .bg(pill_bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_around()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(make_btn("fl-prev", icon_path::PREV, icon_sz, false, cx, |v| v.state.prev()))
+                .child(make_btn("fl-play", play_icon, play_sz, false, cx, |v| v.state.toggle_play_pause()))
+                .child(make_btn("fl-stop", icon_path::STOP, icon_sz, false, cx, |v| v.state.stop()))
+                .child(make_btn("fl-next", icon_path::NEXT, icon_sz, false, cx, |v| v.state.next()))
+                .child(make_btn("fl-shuffle", icon_path::SHUFFLE, icon_sz, shuffle, cx, |v| v.state.toggle_shuffle()))
+                .child(make_btn("fl-repeat", repeat_icon, icon_sz, repeat != RepeatMode::None, cx, |v| v.state.cycle_repeat()));
+            cassette_box = cassette_box.child(transport_row);
+
+            stage = stage.child(cassette_box);
+        }
+
+        div()
+            .id("floating-cassette-root")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .font(ui_font)
+            .cursor_pointer()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(s) = this.dragging {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.apply_drag(s, ev.position, false);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    if let Some(s) = this.dragging.take() {
+                        this.apply_drag(s, ev.position, true);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(stage)
+    }
+
     /// Pushes the active theme's border colour (t.subtle) to the Windows 11 window border.
     fn sync_window_border(&mut self) {
         let c = self.theme.subtle;
@@ -3817,7 +4222,9 @@ impl Render for PlayerView {
             if self.state.theme == "System" {
                 self.theme = Theme::resolve("System");
             }
-            self.sync_window_border();
+            if !self.floating_cassette {
+                self.sync_window_border();
+            }
         }
         self.sync_platform_media();
         self.sync_now_playing_tags(cx);
@@ -3858,6 +4265,14 @@ impl Render for PlayerView {
             _ => icon_path::REPEAT_ALL,
         };
         let shuffle = self.state.shuffle;
+        if self.floating_cassette {
+            if platform::take_floating_exit_request() {
+                cx.defer_in(window, |this, window, cx| {
+                    this.exit_floating_cassette(window, cx);
+                });
+            }
+            return self.render_floating_cassette(window, ui_font, seek_fraction, status, repeat, repeat_icon, shuffle, cx).into_any_element();
+        }
 
         div()
             .id("root")
@@ -3871,7 +4286,7 @@ impl Render for PlayerView {
             .bg(t.bg)
             .text_color(t.fg)
             .font(ui_font)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.scroll_drag.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -4151,5 +4566,6 @@ impl Render for PlayerView {
             )
             .when_some(self.context_menu.as_ref(), |s, _| s.child(self.render_context_menu(window, cx)))
             .when(self.prompt.is_some(), |s| s.child(self.render_prompt(cx)))
+            .into_any_element()
     }
 }

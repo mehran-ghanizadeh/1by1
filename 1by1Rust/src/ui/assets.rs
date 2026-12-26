@@ -43,6 +43,7 @@ pub const ICONS: &[(&str, &[u8])] = &[
     icon!("icons/pin-filled.svg"),
     icon!("icons/reset.svg"),
     icon!("icons/integration.svg"),
+    icon!("icons/cassette.svg"),
 ];
 
 /// Non-SVG raster images embedded into the executable (e.g. titlebar app icon).
@@ -82,6 +83,7 @@ pub mod icon_path {
     pub const PIN_FILLED: &str = "icons/pin-filled.svg";
     pub const RESET: &str = "icons/reset.svg";
     pub const INTEGRATION: &str = "icons/integration.svg";
+    pub const CASSETTE: &str = "icons/cassette.svg";
 }
 
 /// Serves the embedded icons to GPUI's SVG renderer.
@@ -139,7 +141,7 @@ mod tests {
         for p in [
             PREV, PLAY, PAUSE, NEXT, STOP, REPEAT_OFF, REPEAT_ALL, REPEAT_ONE, SHUFFLE, VOLUME,
             VOLUME_MUTE, SUN, MOON, UP, DRIVE, FOLDER, AUDIO, SETTINGS, BACK, EQ, FONT, CHEVRON_DOWN,
-            WIN_MIN, WIN_MAX, WIN_RESTORE, WIN_CLOSE, PIN, PIN_FILLED, RESET, INTEGRATION,
+            WIN_MIN, WIN_MAX, WIN_RESTORE, WIN_CLOSE, PIN, PIN_FILLED, RESET, INTEGRATION, CASSETTE,
         ] {
             assert!(ICONS.iter().any(|(q, _)| *q == p), "{p} not embedded");
         }

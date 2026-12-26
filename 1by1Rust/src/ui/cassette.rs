@@ -1988,3 +1988,149 @@ mod shell_color_tests {
         assert!(a.shadow_image().frame_count() == 1);
     }
 }
+
+// ---------------------------------------------------------------- floating cassette-only view
+
+/// Aspect ratio of the floating cassette window, including the full soft-shadow margin
+/// (SHADOW_PAD on every side of the 978x636 cassette art).
+pub const FLOATING_CANVAS_W: f32 = SRC_SIZE.0 + 2.0 * SHADOW_PAD;
+pub const FLOATING_CANVAS_H: f32 = SRC_SIZE.1 + 2.0 * SHADOW_PAD;
+pub const FLOATING_ASPECT: f32 = FLOATING_CANVAS_W / FLOATING_CANVAS_H;
+
+/// Default, minimum, and maximum floating window widths in logical pixels.
+pub const FLOATING_DEFAULT_W: i32 = 512;
+pub const FLOATING_MIN_W: i32 = 310;
+pub const FLOATING_MAX_W: i32 = 1200;
+
+/// Track seek slider bounds on the lower coloured band of the cassette label (source px):
+/// (x, y, w, h), centred horizontally on the cassette and vertically inside y = 372..431.
+pub const FLOATING_SEEK_SRC: (f32, f32, f32, f32) = (104.0, 380.0, 770.0, 44.0);
+
+/// Transport controls bar on the upper ribbed area of the bottom trapezoid, above the 4 holes
+/// (source px): (x, y, w, h), centred horizontally inside the sloped walls and vertically in y = 468..528.
+pub const FLOATING_TRANSPORT_SRC: (f32, f32, f32, f32) = (234.0, 470.0, 510.0, 56.0);
+
+/// Where the cassette body sits inside a floating window of size (win_w, win_h), leaving room
+/// on every side for the unclipped soft silhouette drop shadow.
+pub fn floating_cassette_rect(win_w: f32, win_h: f32) -> Rect {
+    if win_w <= 0.0 || win_h <= 0.0 {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+    }
+    let scale = (win_w / FLOATING_CANVAS_W).min(win_h / FLOATING_CANVAS_H);
+    let canvas_w = FLOATING_CANVAS_W * scale;
+    let canvas_h = FLOATING_CANVAS_H * scale;
+    let origin_x = (win_w - canvas_w) * 0.5;
+    let origin_y = (win_h - canvas_h) * 0.5;
+    Rect {
+        x: origin_x + SHADOW_PAD * scale,
+        y: origin_y + SHADOW_PAD * scale,
+        w: SRC_SIZE.0 * scale,
+        h: SRC_SIZE.1 * scale,
+    }
+}
+
+/// Seek slider rectangle in floating mode, relative to the cassette body's top-left corner.
+pub fn floating_seek_rect(cassette: Rect) -> Rect {
+    let (x, y, w, h) = FLOATING_SEEK_SRC;
+    let (sx, sy) = src_scale(cassette);
+    Rect { x: x * sx, y: y * sy, w: w * sx, h: h * sy }
+}
+
+/// Transport controls bar rectangle in floating mode, relative to the cassette body's top-left.
+pub fn floating_transport_rect(cassette: Rect) -> Rect {
+    let (x, y, w, h) = FLOATING_TRANSPORT_SRC;
+    let (sx, sy) = src_scale(cassette);
+    Rect { x: x * sx, y: y * sy, w: w * sx, h: h * sy }
+}
+
+/// High-contrast colour scheme for the floating transport controls on the bottom trapezoid,
+/// adapted automatically to the active cassette shell's luminance (e.g. dark ink on Ivory,
+/// crisp light ink on Charcoal/Cobalt/Slate/etc.).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatingControlsPalette {
+    /// True when the shell plastic is light (e.g. Ivory) and needs dark ink.
+    pub light_shell: bool,
+    /// Primary monochrome icon colour (0xRRGGBB).
+    pub icon_rgb: u32,
+    /// Active toggle (Shuffle / Repeat) icon & underline colour (0xRRGGBB).
+    pub active_rgb: u32,
+    /// Translucent pill backdrop behind the transport row (r, g, b, a in 0..=1).
+    pub pill_rgba: (f32, f32, f32, f32),
+    /// Hover highlight inside the transport row (r, g, b, a in 0..=1).
+    pub hover_rgba: (f32, f32, f32, f32),
+}
+
+pub fn floating_controls_palette(shell: CassetteShellColor) -> FloatingControlsPalette {
+    let [r, g, b] = shell.swatch_rgb();
+    let lum = luminance(r, g, b);
+    if lum > 150.0 {
+        FloatingControlsPalette {
+            light_shell: true,
+            icon_rgb: 0x1E1B2E,
+            active_rgb: 0x0F5AD6,
+            pill_rgba: (0.12, 0.11, 0.18, 0.12),
+            hover_rgba: (0.12, 0.11, 0.18, 0.16),
+        }
+    } else {
+        FloatingControlsPalette {
+            light_shell: false,
+            icon_rgb: 0xF4F3F8,
+            active_rgb: 0x7CC4FF,
+            pill_rgba: (0.05, 0.04, 0.08, 0.30),
+            hover_rgba: (1.0, 1.0, 1.0, 0.16),
+        }
+    }
+}
+
+#[cfg(test)]
+mod floating_layout_tests {
+    use super::*;
+
+    #[test]
+    fn floating_cassette_rect_preserves_aspect_and_shadow_margins() {
+        let win_w = 512.0;
+        let win_h = win_w / FLOATING_ASPECT;
+        let r = floating_cassette_rect(win_w, win_h);
+        let expected_aspect = SRC_SIZE.0 / SRC_SIZE.1;
+        assert!(((r.w / r.h) - expected_aspect).abs() < 1e-4);
+        assert!((r.x - (win_w - (r.x + r.w))).abs() < 1e-3);
+        assert!((r.y - (win_h - (r.y + r.h))).abs() < 1e-3);
+        assert!(r.x > 0.0 && r.y > 0.0);
+    }
+
+    #[test]
+    fn floating_seek_and_transport_stay_in_target_zones_and_scale_proportionally() {
+        let small = floating_cassette_rect(310.0, 310.0 / FLOATING_ASPECT);
+        let large = floating_cassette_rect(930.0, 930.0 / FLOATING_ASPECT);
+
+        let s_small = floating_seek_rect(small);
+        let s_large = floating_seek_rect(large);
+        assert!((s_large.w / s_small.w - 3.0).abs() < 1e-3);
+        assert!((s_large.h / s_small.h - 3.0).abs() < 1e-3);
+
+        let t_small = floating_transport_rect(small);
+        let t_large = floating_transport_rect(large);
+        assert!((t_large.w / t_small.w - 3.0).abs() < 1e-3);
+        assert!((t_large.h / t_small.h - 3.0).abs() < 1e-3);
+
+        assert!(s_small.y + s_small.h < t_small.y);
+        assert!(((s_small.x + s_small.w * 0.5) - small.w * 0.5).abs() < 1e-3);
+        assert!(((t_small.x + t_small.w * 0.5) - small.w * 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn floating_controls_palette_adapts_for_ivory_vs_dark_shells() {
+        assert!(floating_controls_palette(CassetteShellColor::Ivory).light_shell);
+        for dark in [
+            CassetteShellColor::Slate,
+            CassetteShellColor::Charcoal,
+            CassetteShellColor::Cobalt,
+            CassetteShellColor::Burgundy,
+            CassetteShellColor::Forest,
+            CassetteShellColor::Amber,
+            CassetteShellColor::Smoke,
+        ] {
+            assert!(!floating_controls_palette(dark).light_shell, "{dark:?} should use light ink");
+        }
+    }
+}

@@ -32,3 +32,10 @@ pub const DELETE_IS_RECOVERABLE: bool = false;
 pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
+
+pub fn enter_floating_cassette(_aspect_ratio: f64, _default_logical_w: i32, _min_logical_w: i32, _max_logical_w: i32) {}
+
+pub fn exit_floating_cassette() {}
+
+pub fn has_floating_exit_request() -> bool { false }
+pub fn take_floating_exit_request() -> bool { false }

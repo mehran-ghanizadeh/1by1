@@ -1,5 +1,8 @@
 package com.onebyone.player.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +43,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +74,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.mutableLongStateOf
 import com.onebyone.player.data.AudioTagReader
 import com.onebyone.player.ui.cassette.CassetteImage
+import com.onebyone.player.ui.cassette.CassetteOrientation
 import com.onebyone.player.ui.cassette.CassetteLabel
 import com.onebyone.player.ui.cassette.CassetteModel
 import com.onebyone.player.ui.cassette.CassetteMotion
@@ -169,7 +176,10 @@ fun MainScreen(
     var deleteTargetTrack by remember { mutableStateOf<TrackItem?>(null) }
     var dockHeightPx by remember { mutableIntStateOf(0) }
     // Full-width animated cassette above the seek slider (toggled by tapping the cassette, Back or Esc).
-    var cassetteExpanded by remember { mutableStateOf(false) }
+    // rememberSaveable: survives any configuration change that does recreate the activity.
+    var cassetteExpanded by rememberSaveable { mutableStateOf(false) }
+    // Orientation lock of the expanded cassette view (always cleared when leaving it).
+    var cassetteOrientationLocked by rememberSaveable { mutableStateOf(false) }
     var escapeRequests by remember { mutableLongStateOf(0L) }
     val cassetteFocus = remember { FocusRequester() }
 
@@ -242,6 +252,20 @@ fun MainScreen(
         stopped = cassetteStopped,
     )
     val cassetteContext = LocalContext.current
+    val orientationActivity = remember(cassetteContext) { cassetteContext.findHostActivity() }
+    // Expanded cassette: follow the device orientation (or keep the locked one); normal view: manifest default.
+    LaunchedEffect(cassetteExpanded, cassetteOrientationLocked, orientationActivity) {
+        if (!cassetteExpanded && cassetteOrientationLocked) {
+            cassetteOrientationLocked = CassetteOrientation.lockAfterExpandedChange(false, cassetteOrientationLocked)
+        }
+        orientationActivity?.let { act ->
+            val wanted = CassetteOrientation.requestedOrientation(cassetteExpanded, cassetteOrientationLocked)
+            if (act.requestedOrientation != wanted) act.requestedOrientation = wanted
+        }
+    }
+    DisposableEffect(orientationActivity) {
+        onDispose { orientationActivity?.requestedOrientation = CassetteOrientation.NORMAL }
+    }
     var cassetteTags by remember { mutableStateOf<TrackDetails?>(null) }
     LaunchedEffect(cassetteTrack?.id) {
         val t = cassetteTrack
@@ -275,7 +299,8 @@ fun MainScreen(
                 .fillMaxSize()
                 .background(palette.bg)
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .displayCutoutPadding(),
         ) {
             // ---------------- title strip (1by1Rust custom titlebar: 32 px, 16 px logo, 12 px title) ----------------
             Row(
@@ -502,6 +527,25 @@ fun MainScreen(
                                 angleDeg = reelAngle,
                                 label = label,
                                 modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        // Orientation lock toggle (top-right). Consumes its own tap, so it never closes the expanded view.
+                        val locked = cassetteOrientationLocked
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (locked) palette.accent.copy(alpha = 0.16f) else palette.bg.copy(alpha = 0.78f))
+                                .border(1.dp, if (locked) palette.accent.copy(alpha = 0.7f) else palette.subtle, RoundedCornerShape(4.dp))
+                                .flatClickable { cassetteOrientationLocked = CassetteOrientation.toggleLock(cassetteOrientationLocked) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            WinIcon(
+                                if (locked) WinIcons.OrientationLock else WinIcons.ScreenRotation,
+                                if (locked) palette.accent else palette.fg,
+                                17.dp,
+                                contentDescription = if (locked) "Unlock orientation" else "Lock orientation",
                             )
                         }
                     }
@@ -997,4 +1041,10 @@ private fun PromptDialog(
             }
         }
     }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }

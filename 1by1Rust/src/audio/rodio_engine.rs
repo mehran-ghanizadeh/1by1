@@ -29,9 +29,26 @@ pub struct RodioEngine {
 }
 
 
+/// Preferred OS output buffer sizes (in frames) tried in order before falling back to the
+/// device default. 4096 frames is ~85 ms at 48 kHz (~93 ms at 44.1 kHz): still snappy for
+/// play/pause/seek/EQ while giving ~4-8x more scheduling headroom than WASAPI's ~10 ms default
+/// when overall CPU usage spikes.
+const PREFERRED_OUTPUT_BUFFER_FRAMES: [u32; 2] = [4096, 2048];
+
+fn open_resilient_sink() -> Result<rodio::MixerDeviceSink, String> {
+    for frames in PREFERRED_OUTPUT_BUFFER_FRAMES {
+        if let Ok(builder) = rodio::DeviceSinkBuilder::from_default_device() {
+            if let Ok(sink) = builder.with_buffer_size(rodio::cpal::BufferSize::Fixed(frames)).open_stream() {
+                return Ok(sink);
+            }
+        }
+    }
+    rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())
+}
+
 impl RodioEngine {
     pub fn new() -> Result<Self, String> {
-        let mut sink = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
+        let mut sink = open_resilient_sink()?;
         sink.log_on_drop(false);
         let player = rodio::Player::connect_new(sink.mixer());
         Ok(Self {

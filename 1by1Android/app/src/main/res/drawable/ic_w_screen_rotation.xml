@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Screen rotation (orientation unlocked): phone outline with a circular rotation arrow. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="16" android:viewportHeight="16">
+    <path android:pathData="M6.1,4.6 L9.9,4.6 A0.7,0.7 0 0 1 10.6,5.3 L10.6,10.7 A0.7,0.7 0 0 1 9.9,11.4 L6.1,11.4 A0.7,0.7 0 0 1 5.4,10.7 L5.4,5.3 A0.7,0.7 0 0 1 6.1,4.6 Z"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineJoin="round" />
+    <path android:pathData="M13.9,6.4 A6,6 0 0 0 8.6,1.6"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round" />
+    <path android:pathData="M8.9,0.2 L7.1,1.6 L8.9,3.0"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path android:pathData="M2.1,9.6 A6,6 0 0 0 7.4,14.4"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round" />
+    <path android:pathData="M7.1,13.0 L8.9,14.4 L7.1,15.8"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
