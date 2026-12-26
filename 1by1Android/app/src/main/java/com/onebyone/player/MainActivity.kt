@@ -278,6 +278,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestStoragePermission = { requestStorageAndNotificationPermissions() },
                     onPickSoundFont = { soundFontPickerLauncher.launch(arrayOf("*/*")) },
+                    onSelectCassetteShell = { name -> updateSettings { copy(cassetteShell = name) } },
                     onResetSoundFont = {
                         app.soundFontManager.setSoundFontUri("")
                         updateSettings { copy(soundFontUri = "", soundFontName = "") }

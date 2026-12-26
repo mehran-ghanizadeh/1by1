@@ -156,6 +156,7 @@ fun MainScreen(
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
+    onSelectCassetteShell: (String) -> Unit = {},
 ) {
     val palette = LocalOneByOnePalette.current
     val density = LocalDensity.current
@@ -224,7 +225,7 @@ fun MainScreen(
 
     // ---------------- animated cassette state ----------------
     val cassetteTrack = playback.currentTrack
-    val cassetteRes = rememberCassetteResources(cassetteTrack?.id)
+    val cassetteRes = rememberCassetteResources(cassetteTrack?.id, settings.cassetteShell)
     val cassetteStopped = cassetteTrack == null || (!playback.isPlaying && playback.positionMs == 0L)
     val cassetteMotion = when {
         playback.isPlaying -> CassetteMotion.Playing
@@ -682,6 +683,8 @@ fun MainScreen(
                 }
 
                 // ---------------- status bar ----------------
+                // Status bar is hidden in the expanded cassette view (matching Windows); the cassette takes the freed space.
+                if (!cassetteExpanded) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = 3.dp).padding(top = 6.dp).height(1.dp).background(palette.subtle))
                 Row(
                     modifier = Modifier
@@ -717,6 +720,7 @@ fun MainScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(start = 8.dp),
                     )
+                }
                 }
             }
         }
@@ -756,6 +760,7 @@ fun MainScreen(
                 onRequestStoragePermission = onRequestStoragePermission,
                 onPickSoundFont = onPickSoundFont,
                 onResetSoundFont = onResetSoundFont,
+                onSelectCassetteShell = onSelectCassetteShell,
                 onDismiss = { showSettingsSheet = false },
             )
         }

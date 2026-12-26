@@ -2,6 +2,9 @@ package com.onebyone.player
 
 import com.onebyone.player.ui.cassette.CassetteHueTracker
 import com.onebyone.player.ui.cassette.CassetteModel
+import com.onebyone.player.ui.cassette.CassetteShellColor
+import com.onebyone.player.ui.cassette.CassetteShellRecolor
+import com.onebyone.player.ui.cassette.CassetteShellTracker
 import com.onebyone.player.ui.cassette.CRect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,13 +20,13 @@ class CassetteTest {
     @Test
     fun spoolRadiiEndpointsAndMiddle() {
         val (l0, r0) = CassetteModel.spoolRadii(0f)
-        assertEquals(CassetteModel.SPOOL_R_MAX, l0, 1e-3f)
-        assertEquals(CassetteModel.SPOOL_R_MIN, r0, 1e-3f)
+        assertEquals(CassetteModel.SPOOL_R_MIN, l0, 1e-3f)
+        assertEquals(CassetteModel.SPOOL_R_MAX, r0, 1e-3f)
         val (lm, rm) = CassetteModel.spoolRadii(0.5f)
         assertEquals(lm, rm, 1e-3f)
         val (l1, r1) = CassetteModel.spoolRadii(1f)
-        assertEquals(CassetteModel.SPOOL_R_MIN, l1, 1e-3f)
-        assertEquals(CassetteModel.SPOOL_R_MAX, r1, 1e-3f)
+        assertEquals(CassetteModel.SPOOL_R_MAX, l1, 1e-3f)
+        assertEquals(CassetteModel.SPOOL_R_MIN, r1, 1e-3f)
     }
 
     @Test
@@ -35,13 +38,13 @@ class CassetteTest {
 
     @Test
     fun spoolRadiiMonotonicAndConstantArea() {
-        var prevL = Float.MAX_VALUE
-        var prevR = -1f
+        var prevL = -1f
+        var prevR = Float.MAX_VALUE
         val area0 = CassetteModel.spoolRadii(0f).let { it.first * it.first + it.second * it.second }
         for (i in 0..100) {
             val (l, r) = CassetteModel.spoolRadii(i / 100f)
-            assertTrue("left shrinks", l <= prevL + 1e-3f)
-            assertTrue("right grows", r >= prevR - 1e-3f)
+            assertTrue("left grows", l >= prevL - 1e-3f)
+            assertTrue("right shrinks", r <= prevR + 1e-3f)
             assertEquals(area0, l * l + r * r, 1f)
             prevL = l
             prevR = r
@@ -151,5 +154,82 @@ class CassetteTest {
         assertEquals(1000f / CassetteModel.ASPECT, r.h, 1e-3f)
         assertEquals(0f, r.x, 1e-3f)
         assertEquals((1000f - r.h) / 2f, r.y, 1e-3f)
+    }
+
+    // ---------------- cassette shell colours ----------------
+
+    @Test
+    fun shellSettingNamesParseAndUnknownFallsBackToRandom() {
+        assertEquals(CassetteShellColor.Random, CassetteShellColor.fromSetting("Random"))
+        for (c in CassetteShellColor.OPTIONS) {
+            assertEquals(c, CassetteShellColor.fromSetting(c.settingName))
+            assertEquals(c, CassetteShellColor.fromSetting(c.settingName.lowercase()))
+        }
+        assertEquals(CassetteShellColor.Random, CassetteShellColor.fromSetting("purple"))
+        assertEquals(CassetteShellColor.Random, CassetteShellColor.fromSetting(""))
+        assertEquals(CassetteShellColor.Random, CassetteShellColor.fromSetting(null))
+        assertEquals("Random", CassetteShellColor.sanitizeSetting("legacy"))
+        assertEquals("Ivory", CassetteShellColor.sanitizeSetting(" ivory "))
+        assertEquals(9, CassetteShellColor.OPTIONS.size)
+        assertEquals(8, CassetteShellColor.FIXED.size)
+        assertFalse(CassetteShellColor.FIXED.contains(CassetteShellColor.Random))
+        assertEquals(listOf(76, 68, 100), CassetteShellColor.Slate.swatchRgb.toList())
+        assertEquals(listOf(226, 216, 190), CassetteShellColor.Ivory.swatchRgb.toList())
+        assertNull(CassetteShellColor.Slate.baseRgb)
+    }
+
+    @Test
+    fun randomShellNeverRepeatsPrevious() {
+        val rnd = Random(7)
+        var prev: CassetteShellColor? = null
+        repeat(500) {
+            val next = CassetteShellColor.randomForTrack(prev, rnd)
+            assertTrue(CassetteShellColor.FIXED.contains(next))
+            if (prev != null) assertTrue(next != prev)
+            prev = next
+        }
+    }
+
+    @Test
+    fun shellTrackerFollowsRandomPerTrackAndFixedPreference() {
+        val t = CassetteShellTracker()
+        val rnd = Random(3)
+        assertEquals(CassetteShellColor.Slate, t.shell)
+        assertTrue(t.syncTrack("a.mp3", rnd))
+        val first = t.shell
+        assertTrue(first != CassetteShellColor.Slate)
+        assertFalse(t.syncTrack("a.mp3", rnd))
+        assertEquals(first, t.shell)
+        t.syncTrack("b.mp3", rnd)
+        assertTrue(t.shell != first)
+        // Fixed colour applies immediately.
+        assertTrue(t.setPreference("Ivory"))
+        assertEquals(CassetteShellColor.Ivory, t.shell)
+        t.syncTrack("c.mp3", rnd)
+        assertEquals(CassetteShellColor.Ivory, t.shell)
+        // Switching to Random keeps the current colour until the next track.
+        assertFalse(t.setPreference("Random"))
+        assertEquals(CassetteShellColor.Ivory, t.shell)
+        t.syncTrack(null, rnd)
+        t.syncTrack("c.mp3", rnd)
+        assertTrue(t.shell != CassetteShellColor.Ivory)
+    }
+
+    @Test
+    fun shellRecolourKeepsShadingAndOutlinesAreDarker() {
+        val base = CassetteShellColor.Ivory.baseRgb!!
+        val ref = 70f
+        val body = CassetteShellRecolor.recolorShell(76, 68, 100, 1f, base, ref)
+        val outline = CassetteShellRecolor.recolorShell(30, 24, 44, 1f, base, ref)
+        assertTrue(CassetteShellRecolor.luminance(outline[0], outline[1], outline[2]) < CassetteShellRecolor.luminance(body[0], body[1], body[2]))
+        // Coverage 0 leaves the pixel unchanged.
+        assertEquals(listOf(76, 68, 100), CassetteShellRecolor.recolorShell(76, 68, 100, 0f, base, ref).toList())
+        // Silver screw (light neutral) and orange band are protected; dark purple outline is not.
+        assertTrue(CassetteShellRecolor.isShellProtectedPixel(200, 200, 205))
+        assertTrue(CassetteShellRecolor.isShellProtectedPixel(230, 120, 30))
+        assertFalse(CassetteShellRecolor.isShellProtectedPixel(30, 24, 44))
+        // Purple body is shell plastic; transparent pixel is not.
+        assertTrue(CassetteShellRecolor.isShellPlasticPixel(255, 76, 68, 100))
+        assertFalse(CassetteShellRecolor.isShellPlasticPixel(0, 76, 68, 100))
     }
 }

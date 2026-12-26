@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,6 +41,7 @@ import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.ui.theme.LocalOneByOnePalette
 import com.onebyone.player.ui.theme.OneByOneFonts
 import com.onebyone.player.ui.theme.OneByOneThemes
+import com.onebyone.player.ui.cassette.CassetteShellColor
 import kotlin.math.roundToInt
 
 /**
@@ -61,6 +63,7 @@ fun SettingsSheet(
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
+    onSelectCassetteShell: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOneByOnePalette.current
@@ -157,7 +160,7 @@ fun SettingsSheet(
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
                 when (selectedTab) {
-                    0 -> DisplaySection(settings, systemDark, onSelectTheme, onUiScaleChange)
+                    0 -> DisplaySection(settings, systemDark, onSelectTheme, onUiScaleChange, onSelectCassetteShell)
                     1 -> FontSection(settings, onSelectEnglishFont, onSelectPersianFont)
                     else -> FolderMidiSection(
                         settings = settings,
@@ -186,6 +189,7 @@ private fun DisplaySection(
     systemDark: Boolean,
     onSelectTheme: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
+    onSelectCassetteShell: (String) -> Unit = {},
 ) {
     val palette = LocalOneByOnePalette.current
     val current = OneByOneThemes.sanitizeName(settings.themeName)
@@ -270,6 +274,10 @@ private fun DisplaySection(
             }
         }
     }
+
+    Spacer(Modifier.height(8.dp))
+    SectionLabel("Cassette shell")
+    CassetteShellSelector(settings.cassetteShell, onSelectCassetteShell)
 
     Spacer(Modifier.height(8.dp))
     SectionLabel("Display zoom")
@@ -470,5 +478,74 @@ private fun SettingsActionRow(
     ) {
         Text(title, color = palette.fg, fontSize = 13.sp)
         Text(subtitle, color = palette.fg.copy(alpha = 0.6f), fontSize = 11.sp)
+    }
+}
+
+private fun shellSwatchColor(c: CassetteShellColor): Color {
+    val s = c.swatchRgb
+    return Color(s[0] / 255f, s[1] / 255f, s[2] / 255f, 1f)
+}
+
+/** Settings -> Display: "Cassette shell" selector (Random + 8 fixed plastic colours with swatches), like Windows. */
+@Composable
+private fun CassetteShellSelector(currentName: String, onSelect: (String) -> Unit) {
+    val palette = LocalOneByOnePalette.current
+    val current = CassetteShellColor.fromSetting(currentName)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        CassetteShellColor.OPTIONS.chunked(3).forEach { chunk ->
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                chunk.forEach { opt ->
+                    val selected = opt == current
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .border(1.dp, if (selected) palette.accent else palette.subtle, RoundedCornerShape(4.dp))
+                            .then(if (selected) Modifier.background(palette.accent.copy(alpha = 0.18f)) else Modifier)
+                            .flatClickable { onSelect(opt.settingName) }
+                            .padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (opt == CassetteShellColor.Random) {
+                            // Random: four colour quarters hinting at the palette.
+                            Column(
+                                Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .border(1.dp, palette.subtle, CircleShape),
+                            ) {
+                                Row(Modifier.weight(1f).fillMaxWidth()) {
+                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Ivory)))
+                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Burgundy)))
+                                }
+                                Row(Modifier.weight(1f).fillMaxWidth()) {
+                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Forest)))
+                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Cobalt)))
+                                }
+                            }
+                        } else {
+                            Box(
+                                Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(shellSwatchColor(opt))
+                                    .border(1.dp, palette.subtle, CircleShape),
+                            )
+                        }
+                        Text(
+                            text = opt.settingName,
+                            color = palette.fg,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                repeat(3 - chunk.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
     }
 }

@@ -110,6 +110,8 @@ data class PlayerSettings(
     val lastSafTreeUri: String = "",
     val soundFontUri: String = "",
     val soundFontName: String = "",
+    /** Settings -> Display -> Cassette shell: "Random" (default) or a fixed shell colour name. */
+    val cassetteShell: String = "Random",
 )
 
 data class PlaybackUiState(

@@ -60,7 +60,7 @@ enum class CassetteMotion { Playing, Paused, Stopped }
 data class CassetteLabel(val line1: String, val line2: String, val cover: ImageBitmap?)
 
 /** Loaded artwork + the shell tinted for the current track. */
-class CassetteResources(val art: CassetteArt, val shell: ImageBitmap, val hue: Float?)
+class CassetteResources(val art: CassetteArt, val shell: ImageBitmap, val hue: Float?, val shellColor: CassetteShellColor = CassetteShellColor.Slate)
 
 /**
  * Loads the static cassette art once and re-tints the single shell whenever [trackKey] changes
@@ -68,22 +68,30 @@ class CassetteResources(val art: CassetteArt, val shell: ImageBitmap, val hue: F
  * the main thread; the previous colour stays visible until the new one is ready.
  */
 @Composable
-fun rememberCassetteResources(trackKey: String?): CassetteResources? {
+fun rememberCassetteResources(trackKey: String?, shellPreference: String = "Random"): CassetteResources? {
     val context = LocalContext.current.applicationContext
     var art by remember { mutableStateOf<CassetteArt?>(null) }
     var res by remember { mutableStateOf<CassetteResources?>(null) }
     val tracker = remember { CassetteHueTracker() }
+    val shellTracker = remember { CassetteShellTracker() }
     LaunchedEffect(Unit) {
-        art = withContext(Dispatchers.Default) { CassetteArt.load(context) }
+        art = withContext(Dispatchers.Default) {
+            CassetteArt.load(context)?.also { it.shadowBitmap() }
+        }
     }
     val loadedArt = art
-    LaunchedEffect(loadedArt, trackKey) {
+    LaunchedEffect(loadedArt, trackKey, shellPreference) {
+        // Trackers are updated even before the art is loaded, so no track / setting change is lost.
+        shellTracker.setPreference(shellPreference)
+        tracker.syncTrack(trackKey)
+        shellTracker.syncTrack(trackKey)
         val a = loadedArt ?: return@LaunchedEffect
-        val changed = tracker.syncTrack(trackKey)
-        if (res == null || changed) {
-            val hue = tracker.hue
-            val bmp = withContext(Dispatchers.Default) { a.tintedShell(hue).asImageBitmap() }
-            res = CassetteResources(a, bmp, hue)
+        val hue = tracker.hue
+        val color = shellTracker.shell
+        val cur = res
+        if (cur == null || cur.hue != hue || cur.shellColor != color) {
+            val bmp = withContext(Dispatchers.Default) { a.tintedShell(hue, color).asImageBitmap() }
+            res = CassetteResources(a, bmp, hue, color)
         }
     }
     return res
@@ -153,9 +161,11 @@ fun DrawScope.drawCassette(
     res: CassetteResources,
     progress: Float,
     angleDeg: Float,
+    shadow: Boolean = false,
 ) {
     val fitted = CassetteModel.fittedCassetteRect(size.width, size.height)
     if (fitted.w <= 0f || fitted.h <= 0f) return
+    if (shadow) drawCassetteShadow(res, fitted)
     val sx = fitted.w / CassetteModel.SRC_W
     val sy = fitted.h / CassetteModel.SRC_H
     withTransform({
@@ -175,6 +185,24 @@ fun DrawScope.drawCassette(
     }
 }
 
+
+/**
+ * Soft drop shadow behind the cassette (expanded view only), following its silhouette and offset
+ * downwards, exactly like 1by1Rust render_expanded_cassette().
+ */
+private fun DrawScope.drawCassetteShadow(res: CassetteResources, fitted: CRect) {
+    val shadow = res.art.shadowBitmap().asImageBitmap()
+    val padX = fitted.w * CassetteArt.SHADOW_PAD / CassetteModel.SRC_W
+    val padY = fitted.h * CassetteArt.SHADOW_PAD / CassetteModel.SRC_H
+    drawImage(
+        image = shadow,
+        srcOffset = IntOffset.Zero,
+        srcSize = IntSize(shadow.width, shadow.height),
+        dstOffset = IntOffset((fitted.x - padX).roundToInt(), (fitted.y - padY).roundToInt()),
+        dstSize = IntSize((fitted.w + 2f * padX).roundToInt(), (fitted.h + 2f * padY).roundToInt()),
+        filterQuality = FilterQuality.High,
+    )
+}
 private fun DrawScope.drawOverlay(res: CassetteResources, progress: Float, angleDeg: Float) {
     val win = CassetteModel.WIN
     val (rl, rr) = CassetteModel.spoolRadii(progress)
@@ -253,7 +281,7 @@ fun ExpandedCassette(
         val availH = with(density) { maxHeight.toPx() }
         val fitted = CassetteModel.fittedCassetteRect(availW, availH)
         Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCassette(res, progress, angleDeg)
+            drawCassette(res, progress, angleDeg, shadow = true)
         }
         if (label != null && fitted.w > 0f) {
             val ink = Color(0xFF1E1B2E)

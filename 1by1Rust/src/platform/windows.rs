@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
@@ -28,7 +28,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetClientRect, HICON, ICONINFO, IsIconic, PostMessageW,
-    RegisterWindowMessageW, WM_COMMAND, WM_NCDESTROY, WM_SIZE,
+    HWND_NOTOPMOST, HWND_TOPMOST, RegisterWindowMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos, WM_COMMAND, WM_NCDESTROY, WM_SIZE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -183,6 +184,31 @@ const SIZE_MINIMIZED: usize = 1;
 const WM_APP_RESYNC_SWAPCHAIN: u32 = 0x8000 + 0x1B71;
 
 static WAS_MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// ---------------------------------------------------------------- always on top (pin to top)
+
+/// Desired "always on top" state (titlebar pin toggle). Kept so it can be re-applied after
+/// the window is restored from minimized and once the HWND exists at startup.
+static ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(false);
+
+/// Applies the stored always-on-top state to the main window.
+/// Never touches a minimized window, so minimizing stays completely normal.
+fn apply_always_on_top(hwnd: HWND) {
+    unsafe {
+        if hwnd.0.is_null() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let after = if ALWAYS_ON_TOP.load(Ordering::Relaxed) { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Pins the main window above other windows (or releases it). The requested state is
+/// remembered even if the window does not exist yet, and applied as soon as it does.
+pub fn set_always_on_top(enabled: bool) {
+    ALWAYS_ON_TOP.store(enabled, Ordering::Relaxed);
+    apply_always_on_top(HWND(main_window()));
+}
 
 /// Tracks WM_SIZE transitions. Returns true when this WM_SIZE is the first non-minimized
 /// size message after a minimize, i.e. when GPUI may have skipped the swap-chain resize.
@@ -373,10 +399,17 @@ unsafe extern "system" fn taskbar_subclass_proc(
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
             }
+            // Restored from minimized: make sure a pinned window is still topmost.
+            if wparam.0 != SIZE_MINIMIZED && ALWAYS_ON_TOP.load(Ordering::Relaxed) {
+                apply_always_on_top(hwnd);
+            }
         }
         return result;
     } else if msg == WM_APP_RESYNC_SWAPCHAIN {
         resync_swapchain_to_client(hwnd);
+        if ALWAYS_ON_TOP.load(Ordering::Relaxed) {
+            apply_always_on_top(hwnd);
+        }
         return LRESULT(0);
     } else if msg == WM_COMMAND {
         let hi = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -670,6 +703,11 @@ pub fn init_media_controls() {
 
     // 2. Initialize Windows SMTC.
     init_smtc_for_hwnd(win_hwnd);
+
+    // 3. Apply a saved "always on top" state requested before the HWND existed.
+    if ALWAYS_ON_TOP.load(Ordering::Relaxed) {
+        apply_always_on_top(win_hwnd);
+    }
 }
 
 /// Syncs track metadata and playback status to Windows SMTC and the Taskbar Thumbnail Toolbar.

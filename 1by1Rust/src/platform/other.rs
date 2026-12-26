@@ -6,6 +6,8 @@ pub fn set_window_border_color(_r: u8, _g: u8, _b: u8, _dark: bool) {}
 
 pub fn set_window_icon() {}
 
+pub fn set_always_on_top(_enabled: bool) {}
+
 pub fn main_window_ready() -> bool {
     true
 }

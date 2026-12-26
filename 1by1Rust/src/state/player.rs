@@ -113,6 +113,10 @@ pub struct PlayerState {
     pub speed: f32,
     pub pitch: f32,
     pub taskbar_progress: bool,
+    /// Pin to top: keep the window above other windows.
+    pub always_on_top: bool,
+    /// Cassette plastic-shell colour setting ("Random" or a fixed colour name).
+    pub cassette_shell: String,
     /// Active background vocal/instrumental stem separation job, if any.
     pub separation_job: Option<crate::audio::separation::SeparationJob>,
     rng: Rng,
@@ -154,6 +158,8 @@ impl PlayerState {
             speed: settings.speed,
             pitch: settings.pitch,
             taskbar_progress: settings.taskbar_progress,
+            always_on_top: settings.always_on_top,
+            cassette_shell: settings.cassette_shell.clone(),
             separation_job: None,
             notice: None,
             rng: Rng::from_time(),
@@ -389,6 +395,21 @@ impl PlayerState {
     pub fn set_taskbar_progress(&mut self, enabled: bool) {
         if self.taskbar_progress != enabled {
             self.taskbar_progress = enabled;
+            self.persist();
+        }
+    }
+
+    pub fn set_always_on_top(&mut self, enabled: bool) {
+        if self.always_on_top != enabled {
+            self.always_on_top = enabled;
+            self.persist();
+        }
+    }
+
+    pub fn set_cassette_shell(&mut self, name: &str) {
+        let name = crate::ui::cassette::CassetteShellColor::sanitize_setting(name);
+        if self.cassette_shell != name {
+            self.cassette_shell = name.to_string();
             self.persist();
         }
     }
@@ -947,6 +968,8 @@ impl PlayerState {
             speed: self.speed,
             pitch: self.pitch,
             taskbar_progress: self.taskbar_progress,
+            always_on_top: self.always_on_top,
+            cassette_shell: self.cassette_shell.clone(),
         }
     }
 

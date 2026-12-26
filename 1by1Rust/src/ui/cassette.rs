@@ -56,6 +56,13 @@ pub struct CassetteArt {
     /// Prepared first frame BEFORE the reel disks were cleared (straight RGBA).
     /// Source for the rotated reel sprites.
     reel_src: Vec<u8>,
+    /// Coverage (0..=255) of the plastic shell body (full and mini resolution).
+    shell_mask: Vec<u8>,
+    mini_shell_mask: Vec<u8>,
+    /// Median luminance of the plastic shell, the reference for shading-preserving recolouring.
+    shell_ref_lum: f32,
+    /// Soft drop-shadow image for the expanded view (built lazily).
+    shadow: std::sync::OnceLock<Arc<RenderImage>>,
 }
 
 /// Size of the mini frame set: about 2x the ~60x39 px mini cassette at 100% zoom, so GPUI
@@ -231,7 +238,7 @@ fn downsample_mask(mask: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
 }
 
 /// Tints the label of one straight-RGBA frame and converts it to premultiplied BGRA.
-fn tint_buffers(src: &[u8], orange: &[u8], cream: &[u8], hue: Option<f32>) -> Vec<u8> {
+fn tint_buffers(src: &[u8], orange: &[u8], cream: &[u8], hue: Option<f32>, shell: &[u8], shell_color: CassetteShellColor, shell_ref: f32) -> Vec<u8> {
         let mut out = Vec::with_capacity(src.len());
         for (i, px) in src.chunks_exact(4).enumerate() {
             let (mut r, mut g, mut b, a) = (px[0], px[1], px[2], px[3]);
@@ -257,10 +264,205 @@ fn tint_buffers(src: &[u8], orange: &[u8], cream: &[u8], hue: Option<f32>) -> Ve
                     b = mix(b, tb);
                 }
             }
+            if let Some(base) = shell_color.base_rgb()
+                && a > 0
+            {
+                let cs = shell.get(i).copied().unwrap_or(0) as f32 / 255.0;
+                let cs = if is_shell_protected_pixel(px) || orange[i] > 64 || cream[i] > 64 { 0.0 } else { cs };
+                if cs > 0.0 {
+                    let (nr, ng, nb) = recolor_shell(r, g, b, cs, base, shell_ref);
+                    r = nr;
+                    g = ng;
+                    b = nb;
+                }
+            }
             let pm = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
             out.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
         }
         out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cassette shell (plastic body) colours.
+
+/// Plastic-shell colour choice: Random (a new colour per loaded track) or one fixed colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CassetteShellColor {
+    Random,
+    Slate,
+    Charcoal,
+    Ivory,
+    Cobalt,
+    Burgundy,
+    Forest,
+    Amber,
+    Smoke,
+}
+
+/// Every selectable option, in Settings order.
+pub const SHELL_OPTIONS: [CassetteShellColor; 9] = [
+    CassetteShellColor::Random,
+    CassetteShellColor::Slate,
+    CassetteShellColor::Charcoal,
+    CassetteShellColor::Ivory,
+    CassetteShellColor::Cobalt,
+    CassetteShellColor::Burgundy,
+    CassetteShellColor::Forest,
+    CassetteShellColor::Amber,
+    CassetteShellColor::Smoke,
+];
+
+/// The fixed colours Random picks from.
+pub const FIXED_SHELL_COLORS: [CassetteShellColor; 8] = [
+    CassetteShellColor::Slate,
+    CassetteShellColor::Charcoal,
+    CassetteShellColor::Ivory,
+    CassetteShellColor::Cobalt,
+    CassetteShellColor::Burgundy,
+    CassetteShellColor::Forest,
+    CassetteShellColor::Amber,
+    CassetteShellColor::Smoke,
+];
+
+impl CassetteShellColor {
+    /// Name stored in settings.json and shown in Settings -> Display.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Random => "Random",
+            Self::Slate => "Slate",
+            Self::Charcoal => "Charcoal",
+            Self::Ivory => "Ivory",
+            Self::Cobalt => "Cobalt",
+            Self::Burgundy => "Burgundy",
+            Self::Forest => "Forest",
+            Self::Amber => "Amber",
+            Self::Smoke => "Smoke",
+        }
+    }
+
+    /// Parses a stored/selected name (case-insensitive); unknown values fall back to Random.
+    pub fn from_setting(name: &str) -> Self {
+        let n = name.trim();
+        SHELL_OPTIONS.iter().copied().find(|c| c.name().eq_ignore_ascii_case(n)).unwrap_or(Self::Random)
+    }
+
+    /// Canonical stored name (unknown -> "Random").
+    pub fn sanitize_setting(name: &str) -> &'static str {
+        Self::from_setting(name).name()
+    }
+
+    /// Base plastic colour (sRGB) that the shell's shading is applied to. None = original art.
+    pub fn base_rgb(self) -> Option<[f32; 3]> {
+        Some(match self {
+            Self::Random | Self::Slate => return None,
+            Self::Charcoal => [46.0, 46.0, 50.0],
+            Self::Ivory => [226.0, 216.0, 190.0],
+            Self::Cobalt => [30.0, 54.0, 112.0],
+            Self::Burgundy => [112.0, 30.0, 46.0],
+            Self::Forest => [30.0, 80.0, 50.0],
+            Self::Amber => [142.0, 90.0, 38.0],
+            Self::Smoke => [72.0, 98.0, 104.0],
+        })
+    }
+
+    /// Swatch colour for the Settings selector (Slate = the original purple-slate body).
+    pub fn swatch_rgb(self) -> [u8; 3] {
+        match self.base_rgb() {
+            Some([r, g, b]) => [r as u8, g as u8, b as u8],
+            None => [76, 68, 100],
+        }
+    }
+}
+
+/// Random fixed shell colour for a newly loaded track, seeded like the label hue and never equal
+/// to the shell colour of the immediately previous track.
+pub fn random_shell_for_track(path: &Path, counter: u64, previous: Option<CassetteShellColor>) -> CassetteShellColor {
+    use std::hash::{Hash, Hasher};
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    "shell".hash(&mut hasher);
+    let mut state = nanos ^ hasher.finish().rotate_left(23) ^ counter.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0x5DEE_CE66_D1B5_4A32;
+    let n = FIXED_SHELL_COLORS.len();
+    let mut ix = (splitmix(&mut state) % n as u64) as usize;
+    if let Some(prev) = previous
+        && FIXED_SHELL_COLORS[ix] == prev
+    {
+        let step = 1 + (splitmix(&mut state) % (n as u64 - 1)) as usize;
+        ix = (ix + step) % n;
+    }
+    FIXED_SHELL_COLORS[ix]
+}
+
+fn luminance(r: u8, g: u8, b: u8) -> f32 {
+    0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
+}
+
+/// Plastic shell body pixels: opaque, purple/blue-violet and not neutral (so the silver screws,
+/// the cream label and the white reels are excluded), and not a dark saturated outline. Used for
+/// the shell mask's reference shading. The orange band and brown tape are warm hues.
+fn is_shell_plastic_pixel(p: &[u8]) -> bool {
+    if p[3] < 8 {
+        return false;
+    }
+    let (h, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+    if s < 0.15 || !(200.0..=320.0).contains(&h) {
+        return false;
+    }
+    !is_dark_shell_outline(h, s, v)
+}
+
+/// Dark purple/blue-violet outline pixels of the shell: the outer border, the inner contour
+/// lines and bevels, the label and window frames, the screw rings and the bottom trapezoid
+/// border. They belong to the shell and take a darker shade of the chosen shell colour.
+fn is_shell_outline_pixel(p: &[u8]) -> bool {
+    if p[3] < 8 {
+        return false;
+    }
+    let (h, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+    (200.0..=320.0).contains(&h) && is_dark_shell_outline(h, s, v)
+}
+
+fn is_dark_shell_outline(_h: f32, s: f32, v: f32) -> bool {
+    (v < 0.28 && s > 0.47) || (v < 0.30 && s > 0.42)
+}
+
+/// Pixels that must never take shell colour even if the blurred mask bleeds slightly into them:
+/// light neutral pixels (silver screws, cream label, white reels) and warm pixels (orange band, tape).
+/// The dark shell outlines are NOT protected: they are recoloured with the shell.
+fn is_shell_protected_pixel(p: &[u8]) -> bool {
+    let (h, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+    if s < 0.15 && v > 0.62 {
+        return true;
+    }
+    s >= 0.25 && (h <= 60.0 || h >= 340.0) && v > 0.45
+}
+/// Soft coverage mask of the plastic shell of a prepared straight-RGBA frame.
+fn build_shell_mask(src: &[u8], w: u32, h: u32) -> (Vec<u8>, f32) {
+    let mut mask = vec![false; (w * h) as usize];
+    let mut lums = Vec::new();
+    for (i, px) in src.chunks_exact(4).enumerate() {
+        let body = is_shell_plastic_pixel(px);
+        // Body plus the dark outlines/borders, so the borders follow the shell colour too.
+        if body || is_shell_outline_pixel(px) {
+            mask[i] = true;
+        }
+        // Reference shading comes from the body only, so adding the dark borders does not
+        // shift the brightness of the recoloured body.
+        if body && px[3] > 200 {
+            lums.push(luminance(px[0], px[1], px[2]));
+        }
+    }
+    lums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let reference = if lums.is_empty() { 70.0 } else { lums[lums.len() / 2].max(1.0) };
+    (prepare_mask(mask_image(&mask, w, h), w, h), reference)
+}
+
+/// Recolours one straight-RGB pixel of the shell towards the base colour, keeping its relative shading.
+fn recolor_shell(r: u8, g: u8, b: u8, cov: f32, base: [f32; 3], reference: f32) -> (u8, u8, u8) {
+    let k = luminance(r, g, b) / reference.max(1.0);
+    let mix = |o: u8, t: f32| (o as f32 + (t.min(255.0) - o as f32) * cov).round().clamp(0.0, 255.0) as u8;
+    (mix(r, base[0] * k), mix(g, base[1] * k), mix(b, base[2] * k))
 }
 
 impl CassetteArt {
@@ -349,7 +551,24 @@ impl CassetteArt {
                 }
             }
         }
-        Some(Self { width: w, height: h, frames, delays, orange, cream, mini_frames, mini_orange, mini_cream, reel_src })
+        let (shell_mask, shell_ref_lum) = build_shell_mask(&frames[0], w, h);
+        let mini_shell_mask = downsample_mask(&shell_mask, w, h, MINI_W, MINI_H);
+        Some(Self {
+            width: w,
+            height: h,
+            frames,
+            delays,
+            orange,
+            cream,
+            mini_frames,
+            mini_orange,
+            mini_cream,
+            reel_src,
+            shell_mask,
+            mini_shell_mask,
+            shell_ref_lum,
+            shadow: std::sync::OnceLock::new(),
+        })
     }
 
     #[cfg(test)]
@@ -375,15 +594,27 @@ impl CassetteArt {
 
     /// Returns frame `ix` with the label hue-shifted to `hue` (or unchanged when `hue` is `None`),
     /// converted to premultiplied BGRA as GPUI expects.
+    #[cfg(test)]
     pub fn tinted_bgra(&self, ix: usize, hue: Option<f32>) -> Vec<u8> {
+        self.tinted_shell_bgra(ix, hue, CassetteShellColor::Slate)
+    }
+
+    /// Frame with the label hue-shifted and the plastic shell recoloured (Slate = original shell).
+    pub fn tinted_shell_bgra(&self, ix: usize, hue: Option<f32>, shell: CassetteShellColor) -> Vec<u8> {
         let src = &self.frames[ix.min(self.frames.len() - 1)];
-        tint_buffers(src, &self.orange, &self.cream, hue)
+        tint_buffers(src, &self.orange, &self.cream, hue, &self.shell_mask, shell, self.shell_ref_lum)
     }
 
     /// Mini-size version of [`tinted_bgra`] (premultiplied BGRA, MINI_W x MINI_H).
+    #[cfg(test)]
     pub fn tinted_mini_bgra(&self, ix: usize, hue: Option<f32>) -> Vec<u8> {
+        self.tinted_mini_shell_bgra(ix, hue, CassetteShellColor::Slate)
+    }
+
+    /// Mini-size version of the shell-recoloured frame.
+    pub fn tinted_mini_shell_bgra(&self, ix: usize, hue: Option<f32>, shell: CassetteShellColor) -> Vec<u8> {
         let src = &self.mini_frames[ix.min(self.mini_frames.len() - 1)];
-        tint_buffers(src, &self.mini_orange, &self.mini_cream, hue)
+        tint_buffers(src, &self.mini_orange, &self.mini_cream, hue, &self.mini_shell_mask, shell, self.shell_ref_lum)
     }
 
     #[cfg(test)]
@@ -392,10 +623,15 @@ impl CassetteArt {
     }
 
     /// Builds one single-frame `RenderImage` per animation frame for the given label hue.
+    #[cfg(test)]
     pub fn render_images(&self, hue: Option<f32>) -> Vec<Arc<RenderImage>> {
+        self.render_shell_images(hue, CassetteShellColor::Slate)
+    }
+
+    fn render_shell_images(&self, hue: Option<f32>, shell: CassetteShellColor) -> Vec<Arc<RenderImage>> {
         (0..self.frames.len())
             .map(|ix| {
-                let buf = image::RgbaImage::from_raw(self.width, self.height, self.tinted_bgra(ix, hue))
+                let buf = image::RgbaImage::from_raw(self.width, self.height, self.tinted_shell_bgra(ix, hue, shell))
                     .expect("frame buffer size matches");
                 Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)))
             })
@@ -403,10 +639,15 @@ impl CassetteArt {
     }
 
     /// Mini-size frames for the cassette in the now-playing row.
+    #[cfg(test)]
     pub fn render_mini_images(&self, hue: Option<f32>) -> Vec<Arc<RenderImage>> {
+        self.render_mini_shell_images(hue, CassetteShellColor::Slate)
+    }
+
+    fn render_mini_shell_images(&self, hue: Option<f32>, shell: CassetteShellColor) -> Vec<Arc<RenderImage>> {
         (0..self.mini_frames.len())
             .map(|ix| {
-                let buf = image::RgbaImage::from_raw(MINI_W, MINI_H, self.tinted_mini_bgra(ix, hue))
+                let buf = image::RgbaImage::from_raw(MINI_W, MINI_H, self.tinted_mini_shell_bgra(ix, hue, shell))
                     .expect("mini frame buffer size matches");
                 Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)))
             })
@@ -414,8 +655,19 @@ impl CassetteArt {
     }
 
     /// Both frame sets for one hue, built together off the UI thread.
+    #[cfg(test)]
     pub fn render_sets(&self, hue: Option<f32>) -> FrameSets {
-        FrameSets { full: self.render_images(hue), mini: self.render_mini_images(hue) }
+        self.render_shell_sets(hue, CassetteShellColor::Slate)
+    }
+
+    /// Both frame sets for one label hue and one plastic-shell colour.
+    pub fn render_shell_sets(&self, hue: Option<f32>, shell: CassetteShellColor) -> FrameSets {
+        FrameSets { full: self.render_shell_images(hue, shell), mini: self.render_mini_shell_images(hue, shell) }
+    }
+
+    #[cfg(test)]
+    pub fn shell_mask(&self) -> &[u8] {
+        &self.shell_mask
     }
 }
 
@@ -478,6 +730,14 @@ pub struct CassetteWidget {
     elapsed: Duration,
     last_tick: Option<Instant>,
     decode_started: bool,
+    /// Settings choice (Random or a fixed colour).
+    shell_pref: CassetteShellColor,
+    /// Resolved plastic-shell colour currently requested (never Random).
+    shell: CassetteShellColor,
+    /// Shell colour of the previous track, so Random never repeats it.
+    prev_shell: Option<CassetteShellColor>,
+    /// (hue, shell) the displayed frames were requested for.
+    requested: Option<(Option<f32>, CassetteShellColor)>,
 }
 
 impl Default for CassetteWidget {
@@ -493,6 +753,10 @@ impl Default for CassetteWidget {
             elapsed: Duration::ZERO,
             last_tick: None,
             decode_started: false,
+            shell_pref: CassetteShellColor::Random,
+            shell: CassetteShellColor::Slate,
+            prev_shell: None,
+            requested: None,
         }
     }
 }
@@ -525,24 +789,33 @@ impl CassetteWidget {
         self.hue
     }
 
-    /// Installs frames tinted for the given hue. Ignored when the hue is stale (the track
-    /// changed again while the frames were being built). Returns the replaced images to
-    /// drop, or the rejected images themselves when stale.
-    pub fn install_images(&mut self, hue: Option<f32>, sets: FrameSets) -> Vec<Arc<RenderImage>> {
-        if hue != self.hue {
+    /// Installs frames tinted for the given hue and shell colour. Ignored when stale (the track
+    /// or the shell setting changed again while the frames were being built). Returns the
+    /// replaced images to drop, or the rejected images themselves when stale.
+    pub fn install_images(&mut self, hue: Option<f32>, shell: CassetteShellColor, sets: FrameSets) -> Vec<Arc<RenderImage>> {
+        if hue != self.hue || shell != self.shell {
             return sets.into_all();
         }
         self.mini_images = sets.mini;
         std::mem::replace(&mut self.images, sets.full)
     }
 
-    /// Tracks the loaded file; picks a new random label hue whenever a different file is loaded.
+    /// Tracks the loaded file; picks a new random label hue (and, when the shell setting is
+    /// Random, a new shell colour) whenever a different file is loaded.
     /// Returns the new hue when the displayed frames need to be rebuilt.
     pub fn sync_track(&mut self, path: Option<&Path>) -> Option<Option<f32>> {
         match path {
             Some(p) if self.track.as_deref() != Some(p) => {
                 self.loads += 1;
                 self.hue = Some(random_hue_for_track(p, self.loads, self.hue));
+                if self.shell_pref == CassetteShellColor::Random {
+                    let previous = if self.track.is_some() || self.prev_shell.is_none() { Some(self.shell) } else { self.prev_shell };
+                    // The very first load has no previous track: any colour is fine, but avoid
+                    // repeating the initial Slate so the change is visible.
+                    let next = random_shell_for_track(p, self.loads, previous);
+                    self.prev_shell = Some(self.shell);
+                    self.shell = next;
+                }
                 self.track = Some(p.to_path_buf());
                 Some(self.hue)
             }
@@ -594,6 +867,39 @@ impl CassetteWidget {
             return self.current_image();
         }
         Some(self.mini_images[self.frame.min(self.mini_images.len() - 1)].clone())
+    }
+
+    /// Applies the Settings -> Display "Cassette shell" choice. Returns true if the resolved
+    /// shell colour changed (the frames must be rebuilt).
+    pub fn set_shell_preference(&mut self, pref: &str) -> bool {
+        let pref = CassetteShellColor::from_setting(pref);
+        if pref == self.shell_pref {
+            return false;
+        }
+        self.shell_pref = pref;
+        if pref != CassetteShellColor::Random && pref != self.shell {
+            self.shell = pref;
+            return true;
+        }
+        if pref != CassetteShellColor::Random {
+            return false;
+        }
+        // Switched to Random: keep the current colour until the next track is loaded.
+        false
+    }
+
+    /// Resolved plastic-shell colour (never Random).
+    pub fn current_shell(&self) -> CassetteShellColor {
+        self.shell
+    }
+
+    /// True when the displayed frames were not requested for the current hue + shell colour.
+    pub fn needs_rebuild(&self) -> bool {
+        self.requested != Some((self.hue, self.shell))
+    }
+
+    pub fn mark_requested(&mut self) {
+        self.requested = Some((self.hue, self.shell));
     }
 
     /// Current reel rotation angle in degrees.
@@ -759,7 +1065,7 @@ mod tests {
         let a = Arc::new(art());
         wdg.set_art(a.clone());
         let imgs = a.render_sets(wdg.current_hue());
-        wdg.install_images(wdg.current_hue(), imgs);
+        wdg.install_images(wdg.current_hue(), wdg.current_shell(), imgs);
         let t0 = Instant::now();
 
         assert!(wdg.sync_track(Some(Path::new("C:/m/one.mp3"))).is_some());
@@ -1099,8 +1405,11 @@ pub const OVERLAY_SRC: (f32, f32, f32, f32) = (228.0, 222.0, 750.0, 352.0);
 pub fn spool_radii(p: f32) -> (f32, f32) {
     let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
     let (mn2, mx2) = (SPOOL_R_MIN * SPOOL_R_MIN, SPOOL_R_MAX * SPOOL_R_MAX);
-    let left = (mn2 + (1.0 - p) * (mx2 - mn2)).sqrt();
-    let right = (mn2 + p * (mx2 - mn2)).sqrt();
+    // Reversed direction: at the start (p = 0) the left roll is small and the right roll is
+    // full; as the track plays the left roll grows and the right roll shrinks, matching the
+    // reel rotation.
+    let left = (mn2 + p * (mx2 - mn2)).sqrt();
+    let right = (mn2 + (1.0 - p) * (mx2 - mn2)).sqrt();
     (left, right)
 }
 
@@ -1310,9 +1619,9 @@ mod spool_tests {
     #[test]
     fn spool_radii_endpoints_and_middle() {
         let (l, r) = spool_radii(0.0);
-        assert!((l - SPOOL_R_MAX).abs() < 1e-3 && (r - SPOOL_R_MIN).abs() < 1e-3);
-        let (l, r) = spool_radii(1.0);
         assert!((l - SPOOL_R_MIN).abs() < 1e-3 && (r - SPOOL_R_MAX).abs() < 1e-3);
+        let (l, r) = spool_radii(1.0);
+        assert!((l - SPOOL_R_MAX).abs() < 1e-3 && (r - SPOOL_R_MIN).abs() < 1e-3);
         let (l, r) = spool_radii(0.5);
         assert!((l - r).abs() < 1e-3);
     }
@@ -1330,8 +1639,8 @@ mod spool_tests {
         let area0 = prev.0 * prev.0 + prev.1 * prev.1;
         for i in 1..=100 {
             let cur = spool_radii(i as f32 / 100.0);
-            assert!(cur.0 < prev.0, "left shrinks");
-            assert!(cur.1 > prev.1, "right grows");
+            assert!(cur.0 > prev.0, "left grows");
+            assert!(cur.1 < prev.1, "right shrinks");
             let area = cur.0 * cur.0 + cur.1 * cur.1;
             assert!((area - area0).abs() < 0.5, "constant area");
             let mir = spool_radii(1.0 - i as f32 / 100.0);
@@ -1354,12 +1663,24 @@ mod spool_tests {
         assert_eq!((w, h), (522, 130));
         let at = |x: u32, y: u32| { let i = (((y - 222) * w + (x - 228)) * 4) as usize; [buf[i], buf[i+1], buf[i+2], buf[i+3]] };
         assert_eq!(at(360, 287)[3], 0);
-        // Gap between the spools: uniformly transparent cut-out.
-        let bg = at(580, 250);
-        assert_eq!(bg[3], 0);
-        let tape = at(420, 287);
-        assert!(tape[3] == 255 && tape[2] > tape[0] + 40, "left tape brown {tape:?}");
-        assert_eq!(at(515, 287)[3], 0);
+        let brown = |px: [u8; 4]| px[3] == 255 && px[2] > px[0] + 40;
+        // Start of the track (p = 0): the right roll is full, the left roll is small.
+        let tape = at(580, 250);
+        assert!(brown(tape), "right tape brown {tape:?}");
+        let tape = at(515, 287);
+        assert!(brown(tape), "right tape brown {tape:?}");
+        // Gap between the spools: uniformly transparent cut-out (left side, beyond the small left roll).
+        let bg = at(420, 287);
+        assert_eq!(bg[3], 0, "gap left of centre {bg:?}");
+        // End of the track (p = 1): the left roll is full, the right roll is small.
+        let (_, _, end) = a.overlay_bgra(1.0, 0.0);
+        let at_end = |x: u32, y: u32| { let i = (((y - 222) * w + (x - 228)) * 4) as usize; [end[i], end[i+1], end[i+2], end[i+3]] };
+        let tape = at_end(420, 287);
+        assert!(brown(tape), "left tape brown {tape:?}");
+        let bg = at_end(580, 250);
+        assert_eq!(bg[3], 0, "gap right of centre {bg:?}");
+        let bg = at_end(515, 287);
+        assert_eq!(bg[3], 0, "gap right of centre {bg:?}");
         let ring = at(288, 240);
         assert!(ring[3] > 200 && ring[0] > 180, "reel ring {ring:?}");
     }
@@ -1458,5 +1779,212 @@ mod spool_tests {
         };
         let _ = (jumps(&full, 522), jumps(&buf, w));
         assert!(a.overlay_mini_image(0.3, 45.0).frame_count() == 1);
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Expanded-view drop shadow: a soft, alpha-blurred silhouette of the cassette, offset downwards.
+
+/// Padding (source px) around the cassette inside the shadow image, so the blur is never clipped.
+pub const SHADOW_PAD: f32 = 56.0;
+/// Downward offset of the shadow (source px).
+pub const SHADOW_OFFSET_Y: f32 = 14.0;
+/// Blur sigma of the shadow (source px).
+const SHADOW_SIGMA: f32 = 16.0;
+/// Peak opacity of the shadow.
+const SHADOW_OPACITY: f32 = 0.42;
+
+impl CassetteArt {
+    /// Shadow image (premultiplied BGRA black) covering the cassette plus SHADOW_PAD on every
+    /// side. Returns (width, height, image).
+    pub fn shadow_image(&self) -> Arc<RenderImage> {
+        self.shadow.get_or_init(|| {
+            let (w, h, buf) = self.shadow_bgra();
+            overlay_render_image(w, h, buf)
+        }).clone()
+    }
+
+    pub fn shadow_bgra(&self) -> (u32, u32, Vec<u8>) {
+        let (w, h) = (self.width, self.height);
+        let pad = SHADOW_PAD.round() as u32;
+        let (sw, sh) = (w + 2 * pad, h + 2 * pad);
+        let mut alpha = image::GrayImage::new(sw, sh);
+        let src = &self.frames[0];
+        let off = SHADOW_OFFSET_Y.round() as u32;
+        for y in 0..h {
+            for x in 0..w {
+                let a = src[((y * w + x) * 4 + 3) as usize];
+                let ty = y + pad + off;
+                if ty < sh {
+                    alpha.put_pixel(x + pad, ty, image::Luma([a]));
+                }
+            }
+        }
+        let blurred = image::imageops::blur(&alpha, SHADOW_SIGMA);
+        let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+        for p in blurred.pixels() {
+            let a = (p.0[0] as f32 * SHADOW_OPACITY).round().clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[0, 0, 0, a]);
+        }
+        (sw, sh, out)
+    }
+}
+
+#[cfg(test)]
+mod shell_color_tests {
+    use super::*;
+
+    fn art() -> CassetteArt {
+        CassetteArt::decode_embedded().expect("embedded cassette gif decodes")
+    }
+
+    fn bgra(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    #[test]
+    fn shell_setting_names_parse_and_unknown_falls_back_to_random() {
+        assert_eq!(CassetteShellColor::from_setting("Random"), CassetteShellColor::Random);
+        for c in SHELL_OPTIONS {
+            assert_eq!(CassetteShellColor::from_setting(c.name()), c);
+            assert_eq!(CassetteShellColor::from_setting(&c.name().to_lowercase()), c);
+        }
+        assert_eq!(CassetteShellColor::from_setting("purple"), CassetteShellColor::Random);
+        assert_eq!(CassetteShellColor::from_setting(""), CassetteShellColor::Random);
+        assert_eq!(CassetteShellColor::sanitize_setting("legacy"), "Random");
+        assert_eq!(FIXED_SHELL_COLORS.len(), 8);
+        assert!(!FIXED_SHELL_COLORS.contains(&CassetteShellColor::Random));
+    }
+
+    #[test]
+    fn random_shell_is_fixed_and_never_repeats_previous_track() {
+        let mut prev: Option<CassetteShellColor> = None;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..400u64 {
+            let name = format!("track{i}.mp3");
+            let c = random_shell_for_track(Path::new(&name), i, prev);
+            assert!(FIXED_SHELL_COLORS.contains(&c), "{c:?} is not a fixed colour");
+            if let Some(p) = prev {
+                assert_ne!(c, p, "shell colour repeated on consecutive tracks");
+            }
+            seen.insert(c);
+            prev = Some(c);
+        }
+        assert_eq!(seen.len(), FIXED_SHELL_COLORS.len(), "every fixed colour is reachable");
+    }
+
+    #[test]
+    fn widget_random_shell_changes_per_track_and_fixed_setting_applies_immediately() {
+        let mut w = CassetteWidget::default();
+        assert_eq!(w.current_shell(), CassetteShellColor::Slate);
+        let mut last = w.current_shell();
+        for name in ["a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3", "f.mp3", "g.mp3", "a.mp3"] {
+            assert!(w.sync_track(Some(Path::new(name))).is_some());
+            assert_ne!(w.current_shell(), last, "random shell must differ from previous track");
+            assert!(FIXED_SHELL_COLORS.contains(&w.current_shell()));
+            last = w.current_shell();
+            // Same file again (pause/resume) keeps the colour.
+            assert!(w.sync_track(Some(Path::new(name))).is_none());
+            assert_eq!(w.current_shell(), last);
+        }
+        // Fixed colour applies immediately and stays across tracks.
+        let fixed = if w.current_shell() == CassetteShellColor::Ivory { "Forest" } else { "Ivory" };
+        let fixed_color = CassetteShellColor::from_setting(fixed);
+        assert!(w.set_shell_preference(fixed));
+        assert_eq!(w.current_shell(), fixed_color);
+        assert!(w.sync_track(Some(Path::new("z.mp3"))).is_some());
+        assert_eq!(w.current_shell(), fixed_color);
+        assert!(!w.set_shell_preference(fixed));
+        // Unknown -> Random, current colour kept until next track.
+        assert!(!w.set_shell_preference("???"));
+        assert_eq!(w.current_shell(), fixed_color);
+        w.sync_track(Some(Path::new("y.mp3")));
+        assert_ne!(w.current_shell(), fixed_color);
+    }
+
+    #[test]
+    fn shell_recolour_changes_body_only() {
+        let a = art();
+        let (w, h) = (a.width, a.height);
+        let sx = |x: u32| x * w / SRC_W;
+        let sy = |y: u32| y * h / SRC_H;
+        let base = a.tinted_shell_bgra(0, Some(200.0), CassetteShellColor::Slate);
+        assert_eq!(base, a.tinted_bgra(0, Some(200.0)), "Slate keeps the original shell");
+        for color in [CassetteShellColor::Charcoal, CassetteShellColor::Ivory, CassetteShellColor::Burgundy, CassetteShellColor::Forest, CassetteShellColor::Cobalt, CassetteShellColor::Amber, CassetteShellColor::Smoke] {
+            let out = a.tinted_shell_bgra(0, Some(200.0), color);
+            // Body pixels change.
+            for (x, y) in [(25u32, 300u32), (489, 20), (955, 300), (489, 560), (400, 222)] {
+                let b = bgra(&base, w, sx(x), sy(y));
+                let o = bgra(&out, w, sx(x), sy(y));
+                assert_ne!(b, o, "{color:?}: body at {x},{y} should change");
+                assert_eq!(b[3], o[3], "alpha preserved");
+            }
+            // Silver screws, label and cleared areas stay untouched.
+            for (x, y) in [(58u32, 63u32), (400, 120), (120, 300)] {
+                assert_eq!(bgra(&base, w, sx(x), sy(y)), bgra(&out, w, sx(x), sy(y)), "{color:?}: {x},{y} must stay");
+            }
+            // Shell borders / outlines follow the shell colour and stay darker than the body.
+            let l = |p: [u8; 4]| luminance(p[2], p[1], p[0]);
+            let body = bgra(&out, w, sx(25), sy(300));
+            for (x, y) in [(489u32, 8u32), (12, 300), (489, 230), (489, 620), (909, 64), (915, 563)] {
+                let b = bgra(&base, w, sx(x), sy(y));
+                let o = bgra(&out, w, sx(x), sy(y));
+                assert_ne!(b, o, "{color:?}: outline at {x},{y} should follow the shell colour");
+                assert_eq!(b[3], o[3], "alpha preserved");
+                assert!(l(o) < l(body) + 1.0, "{color:?}: outline {x},{y} ({}) should be darker than body ({})", l(o), l(body));
+            }
+            // Transparent pixels stay transparent.
+            for (b, o) in base.chunks_exact(4).zip(out.chunks_exact(4)) {
+                assert_eq!(b[3], o[3]);
+                if b[3] == 0 {
+                    assert_eq!(o, [0, 0, 0, 0]);
+                }
+                assert!(o[0] <= o[3] && o[1] <= o[3] && o[2] <= o[3]);
+            }
+            // Shading preserved: a highlight pixel stays lighter than a mid body pixel.
+            let hi = bgra(&out, w, sx(489), sy(20));
+            let mid = bgra(&out, w, sx(25), sy(300));
+            let l = |p: [u8; 4]| luminance(p[2], p[1], p[0]);
+            assert!(l(hi) > l(mid), "{color:?}: highlight {} vs body {}", l(hi), l(mid));
+        }
+        // Mask itself excludes screws and label.
+        let m = a.shell_mask();
+        assert!(m[(sy(63) * w + sx(58)) as usize] < 40, "screw barely in shell mask");
+        assert!(m[(sy(120) * w + sx(400)) as usize] < 40, "label barely in shell mask");
+        assert!(m[(sy(300) * w + sx(25)) as usize] > 200, "body in shell mask");
+    }
+
+    #[test]
+    fn mini_shell_recolours_like_full() {
+        let a = art();
+        let sx = |x: u32| x * MINI_W / SRC_W;
+        let sy = |y: u32| y * MINI_H / SRC_H;
+        let base = a.tinted_mini_shell_bgra(0, None, CassetteShellColor::Slate);
+        let ivory = a.tinted_mini_shell_bgra(0, None, CassetteShellColor::Ivory);
+        assert_ne!(bgra(&base, MINI_W, sx(25), sy(300)), bgra(&ivory, MINI_W, sx(25), sy(300)));
+        assert_eq!(bgra(&base, MINI_W, sx(400), sy(120)), bgra(&ivory, MINI_W, sx(400), sy(120)), "mini label untouched");
+    }
+
+    #[test]
+    fn expanded_shadow_is_soft_padded_and_offset_down() {
+        let a = art();
+        let (w, h, buf) = a.shadow_bgra();
+        let pad = SHADOW_PAD.round() as u32;
+        assert_eq!((w, h), (a.width + 2 * pad, a.height + 2 * pad));
+        // Border of the padded image has faded to (almost) nothing: not clipped.
+        for x in 0..w {
+            assert!(buf[(x * 4 + 3) as usize] <= 2);
+            assert!(buf[(((h - 1) * w + x) * 4 + 3) as usize] <= 2);
+        }
+        // Shadow behind the left body of the cassette is present.
+        let c = (((h / 2) * w + pad + 30) * 4 + 3) as usize;
+        assert!(buf[c] > 40);
+        // Offset downwards: just above the top edge weaker than just below the bottom edge.
+        let top = (((pad - 6) * w + w / 2) * 4 + 3) as usize;
+        let bottom = (((pad + a.height + 6) * w + w / 2) * 4 + 3) as usize;
+        assert!(buf[bottom] > buf[top], "shadow falls downward");
+        assert!(a.shadow_image().frame_count() == 1);
     }
 }

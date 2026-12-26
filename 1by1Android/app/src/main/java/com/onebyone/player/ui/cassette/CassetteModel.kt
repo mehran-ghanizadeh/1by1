@@ -58,8 +58,9 @@ object CassetteModel {
         val pc = if (p.isNaN()) 0f else p.coerceIn(0f, 1f)
         val mn2 = SPOOL_R_MIN * SPOOL_R_MIN
         val mx2 = SPOOL_R_MAX * SPOOL_R_MAX
-        val left = sqrt(mn2 + (1f - pc) * (mx2 - mn2))
-        val right = sqrt(mn2 + pc * (mx2 - mn2))
+        // Reversed direction: the left roll starts small and grows as the track plays.
+        val left = sqrt(mn2 + pc * (mx2 - mn2))
+        val right = sqrt(mn2 + (1f - pc) * (mx2 - mn2))
         return left to right
     }
 

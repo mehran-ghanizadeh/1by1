@@ -145,6 +145,56 @@ fn floating_shadow() -> Vec<BoxShadow> {
     ]
 }
 
+/// Small hover label for titlebar buttons (e.g. "Always on top").
+struct TitlebarTooltip {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for TitlebarTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.subtle.opacity(0.6))
+            .shadow_md()
+            .text_size(px(12.0))
+            .text_color(t.fg)
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
+/// Pill toggle switch shared by the Equalizer enable switch and every boolean Settings option,
+/// so they all look identical: rounded pill track in the accent colour when on / subtle when
+/// off, with a crisp circular thumb on the right when on and on the left when off.
+/// The caller attaches the click handler.
+fn render_toggle_switch(id: impl Into<gpui::ElementId>, enabled: bool, t: Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .w(rems(2.0))
+        .h(rems(1.125))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if enabled { t.accent } else { t.subtle })
+        .child(
+            div()
+                .absolute()
+                .top(rems(0.125))
+                .when(enabled, |d| d.right(rems(0.125)))
+                .when(!enabled, |d| d.left(rems(0.125)))
+                .size(rems(0.875))
+                .rounded_full()
+                .bg(if enabled { t.bg } else { t.fg }),
+        )
+}
+
 impl PlayerView {
     pub fn new(state: PlayerState, cx: &mut Context<Self>) -> Self {
         let theme = Theme::resolve(&state.theme);
@@ -640,7 +690,6 @@ impl PlayerView {
                 .when(checked, |d| d.bg(t.accent.opacity(0.14)))
                 .when(!checked, |d| d.hover(|h| h.bg(t.hover)))
                 .cursor_pointer()
-                .child(checkbox(checked))
                 .child(
                     div()
                         .flex_1()
@@ -650,6 +699,7 @@ impl PlayerView {
                         .child(div().text_size(rems(0.78125)).truncate().child(title))
                         .child(div().text_size(rems(0.65625)).opacity(0.65).truncate().child(hint)),
                 )
+                .child(render_toggle_switch((id, 1usize), checked, t))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -1292,25 +1342,7 @@ impl PlayerView {
             )
             .child(
                 // pill switch: accent track when on, subtle when off; thumb right = on, left = off
-                div()
-                    .id("eq-enable")
-                    .relative()
-                    .w(rems(2.0))
-                    .h(rems(1.125))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if enabled { t.accent } else { t.subtle })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(rems(0.125))
-                            .when(enabled, |d| d.right(rems(0.125)))
-                            .when(!enabled, |d| d.left(rems(0.125)))
-                            .size(rems(0.875))
-                            .rounded_full()
-                            .bg(if enabled { t.bg } else { t.fg }),
-                    )
+                render_toggle_switch("eq-enable", enabled, t)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -1644,6 +1676,82 @@ impl PlayerView {
     // ---------------- settings page ----------------
 
 
+    /// Settings -> Display: "Cassette shell" selector (Random + fixed plastic colours with swatches).
+    fn render_cassette_shell_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::ui::cassette::{CassetteShellColor, SHELL_OPTIONS};
+        let t = self.theme;
+        let current = CassetteShellColor::from_setting(&self.state.cassette_shell);
+        let mut grid = div().flex().flex_col().gap(rems(0.375)).w_full();
+        for (ri, chunk) in SHELL_OPTIONS.chunks(3).enumerate() {
+            let mut row = div().flex().flex_row().gap(rems(0.375)).w_full();
+            for (ci, &opt) in chunk.iter().enumerate() {
+                let i = ri * 3 + ci;
+                let selected = opt == current;
+                let name = opt.name();
+                let swatch = if opt == CassetteShellColor::Random {
+                    // Random: four small colour quarters hinting at the palette.
+                    let q = |c: CassetteShellColor| {
+                        let [r, g, b] = c.swatch_rgb();
+                        div().flex_1().h_full().bg(rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
+                    };
+                    div()
+                        .w(rems(0.875))
+                        .h(rems(0.875))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(t.subtle)
+                        .flex()
+                        .flex_col()
+                        .child(div().flex().flex_row().flex_1().w_full().child(q(CassetteShellColor::Ivory)).child(q(CassetteShellColor::Burgundy)))
+                        .child(div().flex().flex_row().flex_1().w_full().child(q(CassetteShellColor::Forest)).child(q(CassetteShellColor::Cobalt)))
+                        .into_any_element()
+                } else {
+                    let [r, g, b] = opt.swatch_rgb();
+                    div()
+                        .w(rems(0.875))
+                        .h(rems(0.875))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(t.subtle)
+                        .bg(rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
+                        .into_any_element()
+                };
+                row = row.child(
+                    div()
+                        .id(("cassette-shell-option", i))
+                        .flex_1()
+                        .min_w_0()
+                        .h(rems(1.875))
+                        .px(rems(0.375))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rems(0.375))
+                        .rounded(rems(0.25))
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.subtle })
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(t.accent.opacity(0.18)))
+                        .when(!selected, |d| d.hover(|h| h.bg(t.hover)))
+                        .child(swatch)
+                        .child(div().flex_1().min_w_0().text_size(rems(0.75)).truncate().child(name))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.set_cassette_shell(name);
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            grid = grid.child(row);
+        }
+        grid
+    }
+
     fn set_theme_preference(&mut self, pref: &str) {
         self.state.theme = pref.to_string();
         self.theme = Theme::resolve(pref);
@@ -1799,6 +1907,8 @@ impl PlayerView {
                     .py(rems(0.375))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(div().text_size(rems(0.8125)).child("Taskbar progress"))
@@ -1810,18 +1920,7 @@ impl PlayerView {
                             ),
                     )
                     .child(
-                        div()
-                            .id("taskbar-progress-toggle")
-                            .px(rems(0.625))
-                            .py(rems(0.25))
-                            .rounded(rems(0.25))
-                            .border_1()
-                            .border_color(if tb_on { t.accent } else { t.subtle })
-                            .when(tb_on, |d| d.bg(t.accent.opacity(0.2)).text_color(t.accent))
-                            .when(!tb_on, |d| d.hover(|h| h.bg(t.hover)))
-                            .text_size(rems(0.75))
-                            .cursor_pointer()
-                            .child(if tb_on { "On" } else { "Off" })
+                        render_toggle_switch("taskbar-progress-toggle", tb_on, t)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -1837,6 +1936,8 @@ impl PlayerView {
                     .child(theme_row)
                     .child(label("Colour themes").mt(rems(0.25)))
                     .child(theme_grid)
+                    .child(label("Cassette shell").mt(rems(0.5)))
+                    .child(self.render_cassette_shell_selector(cx))
                     .child(label("Display zoom").mt(rems(0.5)))
                     .child(self.render_zoom_row(cx))
                     .child(label("Taskbar").mt(rems(0.5)))
@@ -2348,7 +2449,7 @@ impl PlayerView {
 
     // ---------------- custom titlebar ----------------
 
-    fn render_titlebar(&self, window: &Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let maximized = window.is_maximized();
 
@@ -2363,7 +2464,7 @@ impl PlayerView {
             div()
                 .id(id)
                 .group(id)
-                .w(px(46.0))
+                .w(px(34.0))
                 .h_full()
                 .flex()
                 .items_center()
@@ -2373,6 +2474,41 @@ impl PlayerView {
                 .occlude()
                 .child(glyph)
         };
+
+
+        // Pin to top (always on top): two-state toggle. Off = outline pin in the normal
+        // titlebar colour; on = filled pin in the accent colour on a subtle accent tint.
+        let pinned = self.state.always_on_top;
+        let pin_theme = t;
+        let pin_tip: SharedString = if pinned { "Unpin from top".into() } else { "Always on top".into() };
+        let pin_btn = div()
+            .id("titlebar-pin")
+            .w(px(34.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(pinned, |s| s.bg(t.accent.opacity(0.22)))
+            .hover(move |s| s.bg(if pinned { t.accent.opacity(0.32) } else { t.hover }))
+            .occlude()
+            .tooltip(move |_, cx| {
+                let text = pin_tip.clone();
+                cx.new(|_| TitlebarTooltip { text, theme: pin_theme }).into()
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = !this.state.always_on_top;
+                this.state.set_always_on_top(next);
+                platform::set_always_on_top(next);
+                cx.notify();
+            }))
+            .child(
+                svg()
+                    .path(if pinned { icon_path::PIN_FILLED } else { icon_path::PIN })
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(if pinned { t.accent } else { t.fg }),
+            );
 
         div()
             .id("custom-titlebar")
@@ -2413,6 +2549,7 @@ impl PlayerView {
                     .flex_row()
                     .h_full()
                     .flex_shrink_0()
+                    .child(pin_btn)
                     .child(caption_btn("titlebar-min", icon_path::WIN_MIN, WindowControlArea::Min, false))
                     .child(caption_btn(
                         "titlebar-max",
@@ -3318,15 +3455,18 @@ impl PlayerView {
                     // Tint for whatever track is current by now, off the UI thread.
                     let hue = this.update(cx, |this, _| {
                         this.cassette.set_art(art.clone());
-                        this.cassette.current_hue()
+                        let pref = this.state.cassette_shell.clone();
+                        this.cassette.set_shell_preference(&pref);
+                        this.cassette.mark_requested();
+                        (this.cassette.current_hue(), this.cassette.current_shell())
                     });
-                    let Ok(hue) = hue else { return };
+                    let Ok((hue, shell)) = hue else { return };
                     let images = cx.background_executor().spawn({
                         let art = art.clone();
-                        async move { art.render_sets(hue) }
+                        async move { art.render_shell_sets(hue, shell) }
                     }).await;
                     let _ = this.update(cx, |this, cx| {
-                        for img in this.cassette.install_images(hue, images) {
+                        for img in this.cassette.install_images(hue, shell, images) {
                             cx.drop_image(img, None);
                         }
                         cx.notify();
@@ -3336,15 +3476,21 @@ impl PlayerView {
             .detach();
         }
         let path = self.state.now_playing_path().map(|p| p.to_path_buf());
-        if let Some(hue) = self.cassette.sync_track(path.as_deref())
+        let pref = self.state.cassette_shell.clone();
+        self.cassette.set_shell_preference(&pref);
+        self.cassette.sync_track(path.as_deref());
+        if self.cassette.art.is_some() && self.cassette.needs_rebuild()
             && let Some(art) = self.cassette.art.clone()
         {
+            self.cassette.mark_requested();
+            let hue = self.cassette.current_hue();
+            let shell = self.cassette.current_shell();
             // Build the recoloured frames in the background; the previous colour stays
             // visible until they are ready, so changing tracks never stalls the UI.
             cx.spawn(async move |this, cx| {
-                let images = cx.background_executor().spawn(async move { art.render_sets(hue) }).await;
+                let images = cx.background_executor().spawn(async move { art.render_shell_sets(hue, shell) }).await;
                 let _ = this.update(cx, |this, cx| {
-                    for img in this.cassette.install_images(hue, images) {
+                    for img in this.cassette.install_images(hue, shell, images) {
                         cx.drop_image(img, None);
                     }
                     cx.notify();
@@ -3482,6 +3628,20 @@ impl PlayerView {
                 .top(px(fitted.y))
                 .w(px(fitted.w))
                 .h(px(fitted.h));
+            // Soft drop shadow behind the cassette, following its silhouette.
+            if let Some(shadow) = self.cassette.art.as_ref().map(|a| a.shadow_image()) {
+                let pad_x = fitted.w * cas::SHADOW_PAD / cas::SRC_SIZE.0;
+                let pad_y = fitted.h * cas::SHADOW_PAD / cas::SRC_SIZE.1;
+                cassette_box = cassette_box.child(
+                    img(shadow)
+                        .absolute()
+                        .left(px(-pad_x))
+                        .top(px(-pad_y))
+                        .w(px(fitted.w + 2.0 * pad_x))
+                        .h(px(fitted.h + 2.0 * pad_y))
+                        .object_fit(gpui::ObjectFit::Fill),
+                );
+            }
             if let Some(image) = image.clone() {
                 cassette_box = cassette_box.child(
                     img(image)
@@ -3647,6 +3807,10 @@ impl Render for PlayerView {
             platform::set_window_icon();
             platform::init_media_controls();
             self.icon_applied = platform::main_window_ready();
+            if self.icon_applied && self.state.always_on_top {
+                // Restore the saved "Pin to top" state once the main window exists.
+                platform::set_always_on_top(true);
+            }
         }
         if self.icon_applied {
             // Follows theme changes (Settings -> Display) and live system theme changes.
@@ -3949,8 +4113,9 @@ impl Render for PlayerView {
                         ),
                 )
             })
-            // status bar
-            .child(
+            // status bar (hidden in the expanded cassette view; the window size stays the same and
+            // the expanded cassette simply takes the freed vertical space)
+            .when(!self.cassette_expanded, |s| s.child(
                 div()
                     .flex()
                     .flex_row()
@@ -3979,7 +4144,7 @@ impl Render for PlayerView {
                                     .unwrap_or_else(|| self.state.current_file_info()),
                             ),
                     ),
-            )
+            ))
             .when(self.eq_open && !self.settings_open, |s| s.child(self.render_eq_panel(cx)))
             .when(self.settings_open, |s| s.child(self.render_settings(cx)))
             .when(self.details.is_some(), |s| s.child(self.render_details(cx))),

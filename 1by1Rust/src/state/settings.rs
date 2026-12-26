@@ -40,6 +40,16 @@ pub struct Settings {
     pub pitch: f32,
     /// Show playback progress on the Windows taskbar button.
     pub taskbar_progress: bool,
+    /// Keep the window above other windows ("Pin to top" titlebar toggle).
+    pub always_on_top: bool,
+    /// Cassette plastic-shell colour: "Random" (default) or a fixed colour name
+    /// (Slate, Charcoal, Ivory, Cobalt, Burgundy, Forest, Amber, Smoke).
+    #[serde(default = "default_cassette_shell")]
+    pub cassette_shell: String,
+}
+
+fn default_cassette_shell() -> String {
+    "Random".into()
 }
 
 impl Default for Settings {
@@ -63,6 +73,8 @@ impl Default for Settings {
             speed: 1.0,
             pitch: 0.0,
             taskbar_progress: true,
+            always_on_top: false,
+            cassette_shell: default_cassette_shell(),
         }
     }
 }
@@ -89,6 +101,7 @@ impl Settings {
             self.eq_preset = crate::audio::eq::preset_for_gains(&self.eq_gain_array()).to_string();
         }
         self.theme = crate::ui::theme::sanitize_theme_name(&self.theme).to_string();
+        self.cassette_shell = crate::ui::cassette::CassetteShellColor::sanitize_setting(&self.cassette_shell).to_string();
         // Older files stored shuffle as a fourth repeat mode.
         if self.repeat_mode == RepeatMode::LegacyShuffle {
             self.shuffle = true;
@@ -306,6 +319,52 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert!(!loaded.taskbar_progress);
         assert_eq!(loaded, off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn always_on_top_defaults_false_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("1by1-always-on-top-setting-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        // Settings files written before the pin-to-top button existed have no such key.
+        let old: Settings = serde_json::from_str::<Settings>(r#"{ "volume": 0.5 }"#).unwrap().sanitized();
+        assert!(!old.always_on_top);
+        assert!(!Settings::default().always_on_top);
+
+        let on = Settings { always_on_top: true, ..Default::default() };
+        on.save_to(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("always_on_top"));
+        let loaded = Settings::load_from(&path);
+        assert!(loaded.always_on_top);
+        assert_eq!(loaded, on);
+
+        let off = Settings { always_on_top: false, ..on };
+        off.save_to(&path).unwrap();
+        assert!(!Settings::load_from(&path).always_on_top);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cassette_shell_defaults_random_sanitizes_and_round_trips() {
+        assert_eq!(Settings::default().cassette_shell, "Random");
+        // Files written before the setting existed have no such key.
+        let old: Settings = serde_json::from_str::<Settings>(r#"{ "volume": 0.5 }"#).unwrap().sanitized();
+        assert_eq!(old.cassette_shell, "Random");
+        let unknown: Settings = serde_json::from_str::<Settings>(r#"{ "cassette_shell": "Neon" }"#).unwrap().sanitized();
+        assert_eq!(unknown.cassette_shell, "Random");
+        let lower: Settings = serde_json::from_str::<Settings>(r#"{ "cassette_shell": "ivory" }"#).unwrap().sanitized();
+        assert_eq!(lower.cassette_shell, "Ivory");
+
+        let dir = std::env::temp_dir().join(format!("1by1-cassette-shell-setting-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        for name in ["Burgundy", "Random", "Smoke"] {
+            let s = Settings { cassette_shell: name.into(), ..Default::default() };
+            s.save_to(&path).unwrap();
+            let loaded = Settings::load_from(&path);
+            assert_eq!(loaded.cassette_shell, name);
+            assert_eq!(loaded, s);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

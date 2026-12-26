@@ -39,6 +39,8 @@ pub const ICONS: &[(&str, &[u8])] = &[
     icon!("icons/win-max.svg"),
     icon!("icons/win-restore.svg"),
     icon!("icons/win-close.svg"),
+    icon!("icons/pin.svg"),
+    icon!("icons/pin-filled.svg"),
     icon!("icons/reset.svg"),
     icon!("icons/integration.svg"),
 ];
@@ -76,6 +78,8 @@ pub mod icon_path {
     pub const WIN_MAX: &str = "icons/win-max.svg";
     pub const WIN_RESTORE: &str = "icons/win-restore.svg";
     pub const WIN_CLOSE: &str = "icons/win-close.svg";
+    pub const PIN: &str = "icons/pin.svg";
+    pub const PIN_FILLED: &str = "icons/pin-filled.svg";
     pub const RESET: &str = "icons/reset.svg";
     pub const INTEGRATION: &str = "icons/integration.svg";
 }
@@ -135,7 +139,7 @@ mod tests {
         for p in [
             PREV, PLAY, PAUSE, NEXT, STOP, REPEAT_OFF, REPEAT_ALL, REPEAT_ONE, SHUFFLE, VOLUME,
             VOLUME_MUTE, SUN, MOON, UP, DRIVE, FOLDER, AUDIO, SETTINGS, BACK, EQ, FONT, CHEVRON_DOWN,
-            WIN_MIN, WIN_MAX, WIN_RESTORE, WIN_CLOSE, RESET, INTEGRATION,
+            WIN_MIN, WIN_MAX, WIN_RESTORE, WIN_CLOSE, PIN, PIN_FILLED, RESET, INTEGRATION,
         ] {
             assert!(ICONS.iter().any(|(q, _)| *q == p), "{p} not embedded");
         }

@@ -3,6 +3,7 @@ package com.onebyone.player.data
 import android.content.Context
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.RepeatMode
+import com.onebyone.player.ui.cassette.CassetteShellColor
 
 class SettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences("onebyone_settings", Context.MODE_PRIVATE)
@@ -31,6 +32,7 @@ class SettingsRepository(context: Context) {
             lastSafTreeUri = prefs.getString(KEY_LAST_SAF_URI, "") ?: "",
             soundFontUri = prefs.getString(KEY_SOUNDFONT_URI, "") ?: "",
             soundFontName = prefs.getString(KEY_SOUNDFONT_NAME, "") ?: "",
+            cassetteShell = CassetteShellColor.sanitizeSetting(prefs.getString(KEY_CASSETTE_SHELL, "Random")),
         )
     }
 
@@ -51,6 +53,7 @@ class SettingsRepository(context: Context) {
             .putString(KEY_LAST_SAF_URI, settings.lastSafTreeUri)
             .putString(KEY_SOUNDFONT_URI, settings.soundFontUri)
             .putString(KEY_SOUNDFONT_NAME, settings.soundFontName)
+            .putString(KEY_CASSETTE_SHELL, CassetteShellColor.sanitizeSetting(settings.cassetteShell))
             .apply()
     }
 
@@ -70,5 +73,6 @@ class SettingsRepository(context: Context) {
         private const val KEY_LAST_SAF_URI = "last_saf_uri"
         private const val KEY_SOUNDFONT_URI = "soundfont_uri"
         private const val KEY_SOUNDFONT_NAME = "soundfont_name"
+        private const val KEY_CASSETTE_SHELL = "cassette_shell"
     }
 }
