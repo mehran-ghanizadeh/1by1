@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ported verbatim from 1by1Rust/assets/icons/win-close.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="16" android:viewportHeight="16">
+    <path android:pathData="M3.8,3 L8,7.2 L12.2,3 L13,3.8 L8.8,8 L13,12.2 L12.2,13 L8,8.8 L3.8,13 L3,12.2 L7.2,8 L3,3.8 Z"
+        android:fillColor="#FF000000" />
+</vector>

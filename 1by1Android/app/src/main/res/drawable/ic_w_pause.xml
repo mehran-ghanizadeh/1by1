@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ported verbatim from 1by1Rust/assets/icons/pause.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="14" android:viewportHeight="14">
+    <path android:pathData="M4,3 H6 V11 H4 Z M9,3 H11 V11 H9 Z"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.15"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

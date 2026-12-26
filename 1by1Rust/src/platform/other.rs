@@ -1,0 +1,32 @@
+//! No-op implementations for non-Windows platforms.
+
+use super::{MediaMetadata, TaskbarState};
+
+pub fn set_window_border_color(_r: u8, _g: u8, _b: u8, _dark: bool) {}
+
+pub fn set_window_icon() {}
+
+pub fn main_window_ready() -> bool {
+    true
+}
+
+pub fn set_taskbar_progress(_state: TaskbarState, _fraction: f32) {}
+
+pub fn init_media_controls() {}
+
+pub fn update_media_controls(_meta: &MediaMetadata) {}
+
+pub fn open_containing_folder(path: &std::path::Path) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(path);
+    std::process::Command::new("xdg-open")
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub const DELETE_IS_RECOVERABLE: bool = false;
+
+pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|e| e.to_string())
+}

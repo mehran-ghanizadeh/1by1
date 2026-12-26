@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.OneByOnePlayer" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#2B2B2E</item>
+    </style>
+</resources>

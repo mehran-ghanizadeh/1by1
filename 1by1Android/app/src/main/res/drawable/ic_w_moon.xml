@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ported verbatim from 1by1Rust/assets/icons/moon.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="16" android:viewportHeight="16">
+    <path android:pathData="M13.6,9.9A5.9,5.9 0 1 1 6.1,2.4A4.7,4.7 0 0 0 13.6,9.9Z"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.3"
+        android:strokeLineJoin="round" />
+</vector>

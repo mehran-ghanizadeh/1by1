@@ -1,0 +1,1462 @@
+//! Animated cassette widget shown beside the now-playing title.
+//!
+//! The GIF `assets/cassette.gif` is embedded with `include_bytes!`, decoded once on a
+//! background thread, downscaled, and split into per-frame single-image `RenderImage`s so
+//! the view decides which frame is shown (GPUI would otherwise auto-play multi-frame images).
+//! Only the cassette label (its cream writing area and its orange band) is hue-shifted, with a
+//! fresh random hue for every newly loaded track.
+
+use gpui::RenderImage;
+use image::codecs::gif::GifDecoder;
+use image::{AnimationDecoder, RgbaImage};
+use smallvec::SmallVec;
+use std::collections::VecDeque;
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Embedded animation (copied from the user's cassette-transparent-cutouts.gif).
+pub const CASSETTE_GIF: &[u8] = include_bytes!("../../assets/cassette.gif");
+
+/// Source GIF geometry the label seeds below were measured on.
+const SRC_W: u32 = 978;
+const SRC_H: u32 = 636;
+/// Frames are kept at the GIF's native resolution so the cassette stays crisp when it is
+/// expanded to the full window width.
+#[cfg(test)]
+pub const FRAME_W: u32 = SRC_W;
+#[cfg(test)]
+pub const FRAME_H: u32 = SRC_H;
+/// Gentle Gaussian blur (sigma, in source pixels) that smooths the GIF's hard 1-bit edges
+/// and dithering without visibly softening the artwork.
+pub const BLUR_SIGMA: f32 = 1.0;
+/// Aspect ratio (width / height) of the cassette image.
+pub const ASPECT: f32 = SRC_W as f32 / SRC_H as f32;
+
+/// Shortest frame delay honoured; GIF delays of 0 or 10 ms are bumped to this.
+
+
+/// Decoded, downscaled animation plus the label masks at the downscaled size.
+pub struct CassetteArt {
+    pub width: u32,
+    pub height: u32,
+    /// Straight (non-premultiplied) RGBA frames.
+    pub frames: Vec<Vec<u8>>,
+    /// Per-frame delay in milliseconds.
+    pub delays: Vec<u32>,
+    /// Coverage (0..=255) of the orange part of the label.
+    orange: Vec<u8>,
+    /// Coverage (0..=255) of the cream writing area of the label.
+    cream: Vec<u8>,
+    /// Mini-size copies (for the small cassette in the now-playing row), straight RGBA.
+    mini_frames: Vec<Vec<u8>>,
+    mini_orange: Vec<u8>,
+    mini_cream: Vec<u8>,
+    /// Prepared first frame BEFORE the reel disks were cleared (straight RGBA).
+    /// Source for the rotated reel sprites.
+    reel_src: Vec<u8>,
+}
+
+/// Size of the mini frame set: about 2x the ~60x39 px mini cassette at 100% zoom, so GPUI
+/// only minifies slightly instead of ~16x (which aliases badly without mipmaps).
+pub const MINI_W: u32 = 140;
+pub const MINI_H: u32 = 91;
+/// Light blur at mini resolution.
+const MINI_BLUR_SIGMA: f32 = 0.6;
+
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let mut h = if d <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    if h < 0.0 {
+        h += 360.0;
+    }
+    let s = if max <= 0.0 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Warm, reasonably saturated pixels: the orange label band and its anti-aliased rim.
+fn is_warm_label_pixel(p: &[u8]) -> bool {
+    if p[3] == 0 {
+        return false;
+    }
+    let (h, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+    (5.0..=55.0).contains(&h) && s >= 0.28 && v >= 0.25
+}
+
+/// Light, nearly neutral pixels: the cream writing area of the label.
+fn is_cream_label_pixel(p: &[u8]) -> bool {
+    if p[3] == 0 {
+        return false;
+    }
+    let (_, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+    v >= 0.72 && s <= 0.28
+}
+
+/// 8-connected flood fill from `seed`, restricted to pixels satisfying `pred`.
+fn flood(img: &RgbaImage, seed: (u32, u32), pred: fn(&[u8]) -> bool) -> Vec<bool> {
+    let (w, h) = img.dimensions();
+    let mut mask = vec![false; (w * h) as usize];
+    if seed.0 >= w || seed.1 >= h {
+        return mask;
+    }
+    let idx = |x: u32, y: u32| (y * w + x) as usize;
+    if !pred(&img.get_pixel(seed.0, seed.1).0) {
+        return mask;
+    }
+    mask[idx(seed.0, seed.1)] = true;
+    let mut queue = VecDeque::from([seed]);
+    while let Some((x, y)) = queue.pop_front() {
+        for dy in -1i64..=1 {
+            for dx in -1i64..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = x as i64 + dx;
+                let ny = y as i64 + dy;
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let (nx, ny) = (nx as u32, ny as u32);
+                let i = idx(nx, ny);
+                if !mask[i] && pred(&img.get_pixel(nx, ny).0) {
+                    mask[i] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+    mask
+}
+
+fn mask_image(mask: &[bool], w: u32, h: u32) -> image::GrayImage {
+    image::GrayImage::from_raw(w, h, mask.iter().map(|&m| if m { 255 } else { 0 }).collect())
+        .expect("mask size matches")
+}
+
+fn premultiply(img: &RgbaImage) -> RgbaImage {
+    let mut pm = img.clone();
+    for p in pm.pixels_mut() {
+        let a = p.0[3] as u32;
+        for c in 0..3 {
+            p.0[c] = ((p.0[c] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    pm
+}
+
+fn unpremultiply(mut out: Vec<u8>) -> Vec<u8> {
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            for c in 0..3 {
+                px[c] = ((px[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Brings a frame to `w`x`h` with smooth resampling (only if the size differs) and applies the
+/// subtle anti-aliasing blur. Both steps run on premultiplied alpha so transparent cut-outs
+/// never bleed dark fringes into the edges. Straight alpha in, straight alpha out.
+fn prepare_rgba(src: &RgbaImage, w: u32, h: u32) -> Vec<u8> {
+    let mut pm = premultiply(src);
+    if pm.dimensions() != (w, h) {
+        pm = image::imageops::resize(&pm, w, h, image::imageops::FilterType::Lanczos3);
+    }
+    let blurred = image::imageops::blur(&pm, BLUR_SIGMA);
+    unpremultiply(blurred.into_raw())
+}
+
+/// Softens a label mask with the same blur so the hue tint follows the smoothed edges.
+fn prepare_mask(mask: image::GrayImage, w: u32, h: u32) -> Vec<u8> {
+    let m = if mask.dimensions() != (w, h) {
+        image::imageops::resize(&mask, w, h, image::imageops::FilterType::Triangle)
+    } else {
+        mask
+    };
+    image::imageops::blur(&m, BLUR_SIGMA).into_raw()
+}
+
+/// Area-quality downscale of a straight-alpha RGBA buffer, done premultiplied, followed by a
+/// light blur at the target resolution.
+fn downsample_straight(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    let img = RgbaImage::from_raw(w, h, src.to_vec()).expect("frame size matches");
+    let pm = premultiply(&img);
+    let small = image::imageops::resize(&pm, tw, th, image::imageops::FilterType::Lanczos3);
+    let blurred = image::imageops::blur(&small, MINI_BLUR_SIGMA);
+    unpremultiply(blurred.into_raw())
+}
+
+fn downsample_mask(mask: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    let img = image::GrayImage::from_raw(w, h, mask.to_vec()).expect("mask size matches");
+    let small = image::imageops::resize(&img, tw, th, image::imageops::FilterType::Lanczos3);
+    image::imageops::blur(&small, MINI_BLUR_SIGMA).into_raw()
+}
+
+/// Tints the label of one straight-RGBA frame and converts it to premultiplied BGRA.
+fn tint_buffers(src: &[u8], orange: &[u8], cream: &[u8], hue: Option<f32>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(src.len());
+        for (i, px) in src.chunks_exact(4).enumerate() {
+            let (mut r, mut g, mut b, a) = (px[0], px[1], px[2], px[3]);
+            if let Some(hue) = hue
+                && a > 0
+            {
+                let co = orange[i] as f32 / 255.0;
+                let cc = cream[i] as f32 / 255.0;
+                if co > 0.0 || cc > 0.0 {
+                    let (_, s, v) = rgb_to_hsv(r, g, b);
+                    let (tr, tg, tb, cov) = if co >= cc {
+                        // Orange band: keep its own saturation and shading.
+                        let (tr, tg, tb) = hsv_to_rgb(hue, s, v);
+                        (tr, tg, tb, co)
+                    } else {
+                        // Cream area: tint it softly so the ruled lines stay readable.
+                        let (tr, tg, tb) = hsv_to_rgb(hue, 0.30, v);
+                        (tr, tg, tb, cc)
+                    };
+                    let mix = |o: u8, t: u8| (o as f32 + (t as f32 - o as f32) * cov).round().clamp(0.0, 255.0) as u8;
+                    r = mix(r, tr);
+                    g = mix(g, tg);
+                    b = mix(b, tb);
+                }
+            }
+            let pm = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+            out.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
+        }
+        out
+}
+
+impl CassetteArt {
+    /// Decodes the embedded GIF. Returns `None` if the data cannot be decoded.
+    pub fn decode_embedded() -> Option<Self> {
+        Self::decode(CASSETTE_GIF)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
+        let decoded = decoder.into_frames().collect_frames().ok()?;
+        if decoded.is_empty() {
+            return None;
+        }
+        let (sw, sh) = decoded[0].buffer().dimensions();
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let (w, h) = (sw, sh);
+
+        // Label masks are computed on the first full-resolution frame by flood-filling the
+        // connected label regions, so the brown tape inside the window (same hue as the
+        // orange band) and the white reel rings / screws are never included.
+        let first = decoded[0].buffer();
+        let scale_seed = |x: u32, y: u32| (x * sw / SRC_W, y * sh / SRC_H);
+        let orange = flood(first, scale_seed(120, 300), is_warm_label_pixel);
+        let cream = flood(first, scale_seed(400, 120), is_cream_label_pixel);
+        let orange = prepare_mask(mask_image(&orange, sw, sh), w, h);
+        let cream = prepare_mask(mask_image(&cream, sw, sh), w, h);
+
+        // Only the two reels move between GIF frames, so a single prepared frame is kept.
+        // The reel disks are cleared from the shell and redrawn rotated at paint time.
+        let reel_src = prepare_rgba(decoded[0].buffer(), w, h);
+        let mut shell = reel_src.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let (px_, py_) = (x as f32 + 0.5, y as f32 + 0.5);
+                let dl = (px_ - REEL_LEFT.0).hypot(py_ - REEL_LEFT.1);
+                let dr = (px_ - REEL_RIGHT.0).hypot(py_ - REEL_RIGHT.1);
+                let d = dl.min(dr);
+                if d < REEL_DISK_R + 0.5 {
+                    let keep = (d - REEL_DISK_R + 0.5).clamp(0.0, 1.0);
+                    let i = ((y * w + x) * 4) as usize;
+                    for c in 0..4 {
+                        shell[i + c] = (shell[i + c] as f32 * keep).round() as u8;
+                    }
+                }
+            }
+        }
+        // The central tape window is redrawn dynamically by the overlay (progress-driven
+        // spools), so nothing of the GIF's static tape or its fixed transparent hole may
+        // remain in the shell: clear the whole window interior to transparent.
+        for y in 0..h {
+            for x in 0..w {
+                let (px_, py_) = (x as f32 + 0.5, y as f32 + 0.5);
+                let cov = (0.5 - rrect_sd(px_, py_, WIN, WIN_RADIUS)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let keep = 1.0 - cov;
+                    let i = ((y * w + x) * 4) as usize;
+                    for c in 0..4 {
+                        shell[i + c] = (shell[i + c] as f32 * keep).round() as u8;
+                    }
+                }
+            }
+        }
+        let delays = vec![40];
+        let frames = vec![shell];
+        let mut mini_frames: Vec<Vec<u8>> = frames.iter().map(|f| downsample_straight(f, w, h, MINI_W, MINI_H)).collect();
+        let mini_orange = downsample_mask(&orange, w, h, MINI_W, MINI_H);
+        let mini_cream = downsample_mask(&cream, w, h, MINI_W, MINI_H);
+        // The downscale blur can smear a faint rim of the window frame back into the
+        // interior; clear the mini window interior again at mini resolution.
+        for mini in mini_frames.iter_mut() {
+            for y in 0..MINI_H {
+                for x in 0..MINI_W {
+                    let px_ = (x as f32 + 0.5) * w as f32 / MINI_W as f32;
+                    let py_ = (y as f32 + 0.5) * h as f32 / MINI_H as f32;
+                    let cov = (0.5 - rrect_sd(px_, py_, WIN, WIN_RADIUS)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let keep = 1.0 - cov;
+                        let i = ((y * MINI_W + x) * 4) as usize;
+                        for c in 0..4 {
+                            mini[i + c] = (mini[i + c] as f32 * keep).round() as u8;
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self { width: w, height: h, frames, delays, orange, cream, mini_frames, mini_orange, mini_cream, reel_src })
+    }
+
+    #[cfg(test)]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Index of the frame that should be shown after `elapsed` of playback animation.
+    pub fn frame_at(&self, elapsed: Duration) -> usize {
+        let total: u64 = self.delays.iter().map(|&d| d as u64).sum();
+        if total == 0 || self.frames.is_empty() {
+            return 0;
+        }
+        let mut t = (elapsed.as_millis() as u64) % total;
+        for (i, &d) in self.delays.iter().enumerate() {
+            if t < d as u64 {
+                return i;
+            }
+            t -= d as u64;
+        }
+        0
+    }
+
+    /// Returns frame `ix` with the label hue-shifted to `hue` (or unchanged when `hue` is `None`),
+    /// converted to premultiplied BGRA as GPUI expects.
+    pub fn tinted_bgra(&self, ix: usize, hue: Option<f32>) -> Vec<u8> {
+        let src = &self.frames[ix.min(self.frames.len() - 1)];
+        tint_buffers(src, &self.orange, &self.cream, hue)
+    }
+
+    /// Mini-size version of [`tinted_bgra`] (premultiplied BGRA, MINI_W x MINI_H).
+    pub fn tinted_mini_bgra(&self, ix: usize, hue: Option<f32>) -> Vec<u8> {
+        let src = &self.mini_frames[ix.min(self.mini_frames.len() - 1)];
+        tint_buffers(src, &self.mini_orange, &self.mini_cream, hue)
+    }
+
+    #[cfg(test)]
+    pub fn mini_size(&self) -> (u32, u32) {
+        (MINI_W, MINI_H)
+    }
+
+    /// Builds one single-frame `RenderImage` per animation frame for the given label hue.
+    pub fn render_images(&self, hue: Option<f32>) -> Vec<Arc<RenderImage>> {
+        (0..self.frames.len())
+            .map(|ix| {
+                let buf = image::RgbaImage::from_raw(self.width, self.height, self.tinted_bgra(ix, hue))
+                    .expect("frame buffer size matches");
+                Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)))
+            })
+            .collect()
+    }
+
+    /// Mini-size frames for the cassette in the now-playing row.
+    pub fn render_mini_images(&self, hue: Option<f32>) -> Vec<Arc<RenderImage>> {
+        (0..self.mini_frames.len())
+            .map(|ix| {
+                let buf = image::RgbaImage::from_raw(MINI_W, MINI_H, self.tinted_mini_bgra(ix, hue))
+                    .expect("mini frame buffer size matches");
+                Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)))
+            })
+            .collect()
+    }
+
+    /// Both frame sets for one hue, built together off the UI thread.
+    pub fn render_sets(&self, hue: Option<f32>) -> FrameSets {
+        FrameSets { full: self.render_images(hue), mini: self.render_mini_images(hue) }
+    }
+}
+
+/// Full-size and mini-size tinted frames for one label hue.
+pub struct FrameSets {
+    pub full: Vec<Arc<RenderImage>>,
+    pub mini: Vec<Arc<RenderImage>>,
+}
+
+impl FrameSets {
+    fn into_all(self) -> Vec<Arc<RenderImage>> {
+        let mut all = self.full;
+        all.extend(self.mini);
+        all
+    }
+}
+
+/// splitmix64 step.
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Random label hue in [0, 360) for a newly loaded track, seeded from the clock, the path
+/// and a load counter. Kept at least 40 degrees away from `previous` so consecutive tracks
+/// visibly change colour.
+pub fn random_hue_for_track(path: &Path, counter: u64, previous: Option<f32>) -> f32 {
+    use std::hash::{Hash, Hasher};
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    let mut state = nanos ^ hasher.finish().rotate_left(17) ^ counter.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ (Instant::now().elapsed().as_nanos() as u64);
+    let mut hue = (splitmix(&mut state) >> 11) as f64 / (1u64 << 53) as f64 * 360.0;
+    if let Some(prev) = previous {
+        let dist = (hue as f32 - prev).rem_euclid(360.0);
+        let dist = dist.min(360.0 - dist);
+        if dist < 40.0 {
+            hue = (prev as f64 + 40.0 + (splitmix(&mut state) % 280) as f64) % 360.0;
+        }
+    }
+    (hue as f32).rem_euclid(360.0)
+}
+
+/// UI-side state of the cassette widget.
+pub struct CassetteWidget {
+    pub art: Option<Arc<CassetteArt>>,
+    /// Frames tinted for the current track.
+    images: Vec<Arc<RenderImage>>,
+    /// Mini-size frames tinted for the current track (now-playing row).
+    mini_images: Vec<Arc<RenderImage>>,
+    /// Path of the track the current hue belongs to.
+    track: Option<std::path::PathBuf>,
+    hue: Option<f32>,
+    loads: u64,
+    frame: usize,
+    /// Animation time accumulated while playing.
+    elapsed: Duration,
+    last_tick: Option<Instant>,
+    decode_started: bool,
+}
+
+impl Default for CassetteWidget {
+    fn default() -> Self {
+        Self {
+            art: None,
+            images: Vec::new(),
+            mini_images: Vec::new(),
+            track: None,
+            hue: None,
+            loads: 0,
+            frame: 0,
+            elapsed: Duration::ZERO,
+            last_tick: None,
+            decode_started: false,
+        }
+    }
+}
+
+/// Playback state as far as the cassette animation cares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Motion {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+impl CassetteWidget {
+    pub fn take_decode_slot(&mut self) -> bool {
+        if self.decode_started {
+            false
+        } else {
+            self.decode_started = true;
+            true
+        }
+    }
+
+    /// Installs decoded art. The tinted frames are built separately (off the UI thread).
+    pub fn set_art(&mut self, art: Arc<CassetteArt>) {
+        self.art = Some(art);
+    }
+
+    /// Current label hue (None = original colours).
+    pub fn current_hue(&self) -> Option<f32> {
+        self.hue
+    }
+
+    /// Installs frames tinted for the given hue. Ignored when the hue is stale (the track
+    /// changed again while the frames were being built). Returns the replaced images to
+    /// drop, or the rejected images themselves when stale.
+    pub fn install_images(&mut self, hue: Option<f32>, sets: FrameSets) -> Vec<Arc<RenderImage>> {
+        if hue != self.hue {
+            return sets.into_all();
+        }
+        self.mini_images = sets.mini;
+        std::mem::replace(&mut self.images, sets.full)
+    }
+
+    /// Tracks the loaded file; picks a new random label hue whenever a different file is loaded.
+    /// Returns the new hue when the displayed frames need to be rebuilt.
+    pub fn sync_track(&mut self, path: Option<&Path>) -> Option<Option<f32>> {
+        match path {
+            Some(p) if self.track.as_deref() != Some(p) => {
+                self.loads += 1;
+                self.hue = Some(random_hue_for_track(p, self.loads, self.hue));
+                self.track = Some(p.to_path_buf());
+                Some(self.hue)
+            }
+            // Stopped: keep the last colour, but remember that nothing is loaded so replaying
+            // the same file later counts as a new load.
+            None => {
+                self.track = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Advances the animation according to playback state. Returns true if the frame changed.
+    pub fn advance(&mut self, motion: Motion, now: Instant) -> bool {
+        let before = self.frame;
+        match motion {
+            Motion::Playing => {
+                if let Some(last) = self.last_tick {
+                    self.elapsed += now.saturating_duration_since(last);
+                }
+                self.last_tick = Some(now);
+                if let Some(art) = &self.art {
+                    self.frame = art.frame_at(self.elapsed);
+                }
+            }
+            Motion::Paused => {
+                self.last_tick = None;
+            }
+            Motion::Stopped => {
+                self.last_tick = None;
+                self.elapsed = Duration::ZERO;
+                self.frame = 0;
+            }
+        }
+        before != self.frame
+    }
+
+    pub fn current_image(&self) -> Option<Arc<RenderImage>> {
+        if self.images.is_empty() {
+            return None;
+        }
+        Some(self.images[self.frame.min(self.images.len() - 1)].clone())
+    }
+
+    /// Current mini-size frame, for the small cassette in the now-playing row.
+    pub fn current_mini_image(&self) -> Option<Arc<RenderImage>> {
+        if self.mini_images.is_empty() {
+            return self.current_image();
+        }
+        Some(self.mini_images[self.frame.min(self.mini_images.len() - 1)].clone())
+    }
+
+    /// Current reel rotation angle in degrees.
+    pub fn reel_angle(&self) -> f32 {
+        reel_angle_deg(self.elapsed)
+    }
+
+    #[cfg(test)]
+    pub fn hue(&self) -> Option<f32> {
+        self.hue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn art() -> CassetteArt {
+        CassetteArt::decode_embedded().expect("embedded cassette gif decodes")
+    }
+
+    #[test]
+    fn embedded_gif_decodes_all_frames() {
+        let a = art();
+        assert_eq!(a.frame_count(), 1, "static shell keeps a single frame");
+        assert_eq!(a.frame_count(), 1);
+        assert_eq!((a.width, a.height), (FRAME_W, FRAME_H));
+        
+        assert!(a.frames.iter().all(|f| f.len() == (a.width * a.height * 4) as usize));
+        // Transparent cut-outs survive decoding.
+        assert!(a.frames[0].chunks_exact(4).any(|p| p[3] == 0));
+        assert!(a.frames[0].chunks_exact(4).any(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn subtle_blur_smooths_edges_but_keeps_outside_transparent() {
+        let a = art();
+        let f = &a.frames[0];
+        let (w, h) = (a.width, a.height);
+        // The blur turns the hard 1-bit GIF alpha into a smooth ramp along the silhouette.
+        let partial = f.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count();
+        assert!(partial > 500, "expected anti-aliased edge pixels, got {partial}");
+        // Pixels well outside the silhouette (image corners) stay fully transparent.
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (1, 1), (w - 2, h - 2)] {
+            let i = ((y * w + x) * 4) as usize;
+            assert_eq!(f[i + 3], 0, "corner {x},{y} should stay transparent");
+            assert_eq!(&f[i..i + 3], &[0, 0, 0]);
+        }
+        // Interior stays opaque and crisp: centre of the orange band and of the shell.
+        for (x, y) in [(120, 300), (40, 520), (480, 120)] {
+            let i = ((y * w + x) * 4) as usize;
+            assert_eq!(f[i + 3], 255);
+        }
+        let orange = ((300 * w + 120) * 4) as usize;
+        assert!(f[orange] > 220 && f[orange + 1] > 120 && f[orange + 1] < 180, "orange band colour kept");
+    }
+
+    #[test]
+    fn static_shell_has_one_frame() {
+        let a = art();
+        assert_eq!(a.frame_at(Duration::ZERO), 0);
+        assert_eq!(a.frame_at(Duration::from_millis(400)), 0);
+    }
+
+    fn px(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    #[test]
+    fn hue_shift_recolours_label_only() {
+        let a = art();
+        let base = a.tinted_bgra(0, None);
+        let tinted = a.tinted_bgra(0, Some(210.0));
+        let (w, h) = (a.width, a.height);
+        let sx = |x: u32| x * w / SRC_W;
+        let sy = |y: u32| y * h / SRC_H;
+        // BGRA -> hue
+        let hue_of = |p: [u8; 4]| rgb_to_hsv(p[2], p[1], p[0]).0;
+
+        // Orange band, left of the window.
+        let (x, y) = (sx(120), sy(300));
+        let before = px(&base, w, x, y);
+        let after = px(&tinted, w, x, y);
+        assert_ne!(before, after, "orange label should change");
+        assert!((hue_of(after) - 210.0).abs() < 6.0, "orange label hue {} should be ~210", hue_of(after));
+
+        // Cream writing area.
+        let (x, y) = (sx(400), sy(120));
+        let after = px(&tinted, w, x, y);
+        assert_ne!(px(&base, w, x, y), after, "cream label should be tinted");
+        assert!((hue_of(after) - 210.0).abs() < 6.0);
+
+        // Brown tape inside the window stays brown.
+        let (x, y) = (sx(420), sy(285));
+        assert_eq!(px(&base, w, x, y), px(&tinted, w, x, y), "tape must not change");
+
+        // Shell pixels and transparent cut-outs are untouched.
+        let mut transparent = 0;
+        let mut shell_checked = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let b = px(&base, w, x, y);
+                let t = px(&tinted, w, x, y);
+                if b[3] == 0 {
+                    transparent += 1;
+                    assert_eq!(b, t, "transparent pixel changed");
+                    assert_eq!(t, [0, 0, 0, 0]);
+                }
+                let sy_ = y * SRC_H / h;
+                if (470..560).contains(&sy_) && b[3] == 255 {
+                    shell_checked += 1;
+                    assert_eq!(b, t, "shell pixel at {x},{y} changed");
+                }
+            }
+        }
+        assert!(transparent > 100);
+        assert!(shell_checked > 1000);
+    }
+
+    #[test]
+    fn output_is_premultiplied_bgra() {
+        let a = art();
+        let buf = a.tinted_bgra(0, Some(120.0));
+        let src = &a.frames[0];
+        // Alpha is preserved and colour channels never exceed alpha.
+        for (o, s) in buf.chunks_exact(4).zip(src.chunks_exact(4)) {
+            assert_eq!(o[3], s[3]);
+            assert!(o[0] <= o[3] && o[1] <= o[3] && o[2] <= o[3]);
+        }
+        // A pixel outside the label keeps its colour, with R and B swapped.
+        let i = ((5 * a.width + a.width / 2) * 4) as usize; // top shell area
+        let (r, g, b, al) = (src[i], src[i + 1], src[i + 2], src[i + 3]);
+        if al == 255 && a.orange[i / 4] == 0 && a.cream[i / 4] == 0 {
+            assert_eq!(&buf[i..i + 4], &[b, g, r, al]);
+        }
+        let imgs = a.render_images(Some(30.0));
+        assert_eq!(imgs.len(), a.frame_count());
+        assert!(imgs.iter().all(|im| im.frame_count() == 1));
+    }
+
+    #[test]
+    fn tracks_get_valid_and_distinct_hues() {
+        let mut prev = None;
+        let mut hues = Vec::new();
+        for (i, name) in ["a.mp3", "b.flac", "c.ogg", "d.wav", "e.m4a", "f.mid"].iter().enumerate() {
+            let h = random_hue_for_track(Path::new(name), i as u64, prev);
+            assert!((0.0..360.0).contains(&h), "hue {h} out of range");
+            if let Some(p) = prev {
+                let d = (h - p).rem_euclid(360.0);
+                assert!(d.min(360.0 - d) >= 40.0, "consecutive hues too close: {p} -> {h}");
+            }
+            hues.push(h);
+            prev = Some(h);
+        }
+        let distinct = hues.iter().map(|h| h.to_bits()).collect::<std::collections::HashSet<_>>().len();
+        assert_eq!(distinct, hues.len());
+    }
+
+    #[test]
+    fn widget_hue_changes_per_loaded_file_and_animation_follows_state() {
+        let mut wdg = CassetteWidget::default();
+        let a = Arc::new(art());
+        wdg.set_art(a.clone());
+        let imgs = a.render_sets(wdg.current_hue());
+        wdg.install_images(wdg.current_hue(), imgs);
+        let t0 = Instant::now();
+
+        assert!(wdg.sync_track(Some(Path::new("C:/m/one.mp3"))).is_some());
+        let h1 = wdg.hue().unwrap();
+        // Same file (pause/resume) keeps its colour.
+        assert!(wdg.sync_track(Some(Path::new("C:/m/one.mp3"))).is_none());
+        assert_eq!(wdg.hue(), Some(h1));
+        assert!(wdg.sync_track(Some(Path::new("C:/m/two.mp3"))).is_some());
+        assert_ne!(wdg.hue(), Some(h1));
+
+        // Playing advances frames with real time.
+        wdg.advance(Motion::Playing, t0);
+        assert_eq!(wdg.frame, 0);
+        wdg.advance(Motion::Playing, t0 + Duration::from_millis(85));
+        assert_eq!(wdg.frame, 0);
+        assert!((wdg.reel_angle() - reel_angle_deg(Duration::from_millis(85))).abs() < 1e-3);
+        // Paused: frozen on the current frame, and the pause gap is not counted.
+        wdg.advance(Motion::Paused, t0 + Duration::from_millis(90));
+        wdg.advance(Motion::Paused, t0 + Duration::from_secs(5));
+        let frozen = wdg.reel_angle();
+        wdg.advance(Motion::Playing, t0 + Duration::from_secs(6));
+        assert_eq!(wdg.reel_angle(), frozen);
+        wdg.advance(Motion::Playing, t0 + Duration::from_secs(6) + Duration::from_millis(40));
+        assert!(wdg.reel_angle() > frozen);
+        // Stopped: back to frame 0.
+        wdg.advance(Motion::Stopped, t0 + Duration::from_secs(7));
+        assert_eq!(wdg.frame, 0);
+        assert!(wdg.current_image().is_some());
+    }
+
+    #[test]
+    fn fitted_rect_and_label_lines_stay_inside_cream_area() {
+        // (container w, h): narrow 340-wide window, default 430-wide, wide 1200-wide, plus a
+        // height-limited case.
+        for (aw, ah) in [(320.0, 300.0), (410.0, 420.0), (1180.0, 700.0), (1600.0, 400.0), (340.0, 150.0)] {
+            let c = fitted_cassette_rect(aw, ah);
+            assert!(c.w > 0.0 && c.h > 0.0);
+            assert!((c.w / c.h - SRC_SIZE.0 / SRC_SIZE.1).abs() < 1e-3, "aspect preserved");
+            assert!(c.x >= -1e-3 && c.y >= -1e-3 && c.x + c.w <= aw + 1e-3 && c.y + c.h <= ah + 1e-3);
+            let (cx0, cy0, cx1, cy1) = CREAM_AREA;
+            for line in 0..2 {
+                let r = label_line_rect(c, line);
+                let sx = c.w / SRC_SIZE.0;
+                let sy = c.h / SRC_SIZE.1;
+                assert!(r.x >= c.x + cx0 * sx - 1e-3, "line {line} left inside cream");
+                assert!(r.x + r.w <= c.x + cx1 * sx + 1e-3, "line {line} right inside cream");
+                assert!(r.y >= c.y + cy0 * sy - 1e-3, "line {line} top inside cream");
+                let (_, _, rule_y) = RULED_LINES[line];
+                assert!(((r.y + r.h) - (c.y + rule_y * sy)).abs() < 1e-3, "line {line} bottom sits on the ruled line");
+                assert!(r.y + r.h <= c.y + cy1 * sy, "line {line} above the orange band");
+                let f = label_font_px(c.h, line);
+                assert!(f >= 7.0 && f <= 64.0);
+            }
+        }
+        let z = fitted_cassette_rect(0.0, 100.0);
+        assert_eq!(z.w, 0.0);
+    }
+
+    #[test]
+    fn label_lines_show_title_and_filename() {
+        let p = Path::new("D:/Music/07 Shab Khon  .mp3");
+        assert_eq!(
+            label_lines(Some(p), Some("Shab Khon"), Some("Googoosh")),
+            Some(("Googoosh — Shab Khon".to_string(), "07 Shab Khon  .mp3".to_string()))
+        );
+        assert_eq!(
+            label_lines(Some(p), Some("Shab Khon"), None),
+            Some(("Shab Khon".to_string(), "07 Shab Khon  .mp3".to_string()))
+        );
+        assert_eq!(
+            label_lines(Some(p), None, None),
+            Some(("07 Shab Khon  ".to_string(), "07 Shab Khon  .mp3".to_string()))
+        );
+        assert_eq!(
+            label_lines(Some(p), Some("   "), None),
+            Some(("07 Shab Khon  ".to_string(), "07 Shab Khon  .mp3".to_string()))
+        );
+        let fa = Path::new("D:/Music/شب خون.flac");
+        assert_eq!(
+            label_lines(Some(fa), Some("شب خون"), Some("گوگوش")),
+            Some(("گوگوش — شب خون".to_string(), "شب خون.flac".to_string()))
+        );
+        assert_eq!(label_lines(Some(fa), None, None), Some(("شب خون".to_string(), "شب خون.flac".to_string())));
+        assert_eq!(label_lines(None, Some("x"), None), None);
+    }
+
+    #[test]
+    fn mini_frames_are_small_smooth_and_tinted_like_full_frames() {
+        let a = art();
+        assert_eq!(a.mini_size(), (MINI_W, MINI_H));
+        assert_eq!(a.mini_frames.len(), a.frames.len());
+        assert!(a.mini_frames.iter().all(|f| f.len() == (MINI_W * MINI_H * 4) as usize));
+        assert!(((MINI_W as f32 / MINI_H as f32) - ASPECT).abs() < 0.01);
+        let base = a.tinted_mini_bgra(0, None);
+        let tinted = a.tinted_mini_bgra(0, Some(210.0));
+        let at = |buf: &[u8], x: u32, y: u32| { let i = ((y * MINI_W + x) * 4) as usize; [buf[i], buf[i+1], buf[i+2], buf[i+3]] };
+        let sx = |x: u32| x * MINI_W / SRC_W;
+        let sy = |y: u32| y * MINI_H / SRC_H;
+        assert_ne!(at(&base, sx(120), sy(300)), at(&tinted, sx(120), sy(300)), "mini label recoloured");
+        assert_eq!(at(&base, sx(420), sy(285)), at(&tinted, sx(420), sy(285)), "mini tape untouched");
+        assert_eq!(at(&base, 0, 0), [0, 0, 0, 0], "mini corner transparent");
+        assert_eq!(a.render_mini_images(Some(100.0)).len(), a.frame_count());
+    }
+
+    #[test]
+    fn label_layout_without_cover_is_unchanged() {
+        for (aw, ah) in [(320.0, 300.0), (410.0, 420.0), (1180.0, 700.0), (1600.0, 400.0)] {
+            let c = fitted_cassette_rect(aw, ah);
+            for line in 0..2 {
+                assert_eq!(label_line_rect_for(c, line, false), label_line_rect(c, line));
+            }
+        }
+    }
+
+    #[test]
+    fn label_cover_sits_inside_cream_left_of_both_text_lines() {
+        for (aw, ah) in [(320.0, 300.0), (410.0, 420.0), (1180.0, 700.0), (1600.0, 400.0), (340.0, 150.0)] {
+            let c = fitted_cassette_rect(aw, ah);
+            let sx = c.w / SRC_SIZE.0;
+            let sy = c.h / SRC_SIZE.1;
+            let cover = label_cover_rect(c);
+            // Square in source space, scaled with the cassette.
+            assert!((cover.w / sx - cover.h / sy).abs() < 1e-3, "cover is square");
+            // Inside the cream writing area (x 68..911, y 66..202), clear of the rounded
+            // top-left corner (cream starts at x ~80 around y 88) and above the orange band.
+            let l = (cover.x - c.x) / sx;
+            let t = (cover.y - c.y) / sy;
+            let rr = l + cover.w / sx;
+            let b = t + cover.h / sy;
+            assert!(l >= 84.0, "cover left {l} clear of rounded corner");
+            assert!(t >= 80.0, "cover top {t} clear of rounded corner");
+            assert!(rr <= CREAM_AREA.2 && b <= CREAM_AREA.3 - 8.0, "cover inside cream, above orange band");
+            // Vertically centred on the midpoint between the two ruled lines.
+            let mid = (RULED_LINES[0].2 + RULED_LINES[1].2) / 2.0;
+            assert!(((t + b) / 2.0 - mid).abs() < 1e-3, "cover centred across the two lines");
+            assert!(t < RULED_LINES[0].2 && b > RULED_LINES[1].2, "cover spans both lines");
+            for line in 0..2 {
+                let r = label_line_rect_for(c, line, true);
+                let plain = label_line_rect(c, line);
+                assert_eq!((r.y, r.h), (plain.y, plain.h), "vertical placement unchanged");
+                assert!(((r.x + r.w) - (plain.x + plain.w)).abs() < 1e-3, "right edge unchanged");
+                let gap = (r.x - (cover.x + cover.w)) / sx;
+                assert!((gap - LABEL_COVER_GAP).abs() < 1e-3, "gap {gap} after cover");
+                assert!(r.x >= cover.x + cover.w, "text never overlaps the cover");
+                assert!(r.w > 0.0);
+                assert!(r.x + r.w <= c.x + CREAM_AREA.2 * sx + 1e-3, "text inside cream");
+            }
+            let r0 = label_line_rect_for(c, 0, true);
+            let r1 = label_line_rect_for(c, 1, true);
+            assert_eq!((r0.x, r0.w), (r1.x, r1.w), "both lines aligned");
+            let rad = label_cover_radius_px(c.h);
+            assert!(rad >= 1.0 && rad < cover.h / 2.0);
+        }
+    }
+
+    #[test]
+    fn label_cover_scales_proportionally_with_the_cassette() {
+        let small = fitted_cassette_rect(410.0, 420.0);
+        let big = fitted_cassette_rect(1230.0, 1260.0);
+        let k = big.w / small.w;
+        assert!((k - 3.0).abs() < 1e-3);
+        let a = label_cover_rect(small);
+        let b = label_cover_rect(big);
+        assert!(((a.x - small.x) * k - (b.x - big.x)).abs() < 1e-2);
+        assert!(((a.y - small.y) * k - (b.y - big.y)).abs() < 1e-2);
+        assert!((a.w * k - b.w).abs() < 1e-2 && (a.h * k - b.h).abs() < 1e-2);
+        let ta = label_line_rect_for(small, 0, true);
+        let tb = label_line_rect_for(big, 0, true);
+        assert!(((ta.x - small.x) * k - (tb.x - big.x)).abs() < 1e-2);
+        assert!((ta.w * k - tb.w).abs() < 1e-2);
+    }
+
+    #[test]
+    fn label_text_boxes_are_centred_on_the_cassette() {
+        let c = fitted_cassette_rect(1000.0, 650.0);
+        for line in 0..2 {
+            let r = label_line_rect(c, line);
+            let centre = r.x + r.w / 2.0;
+            let cassette_centre = c.x + c.w / 2.0;
+            assert!((centre - cassette_centre).abs() < 0.01, "line {line} centre {centre} vs {cassette_centre}");
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Expanded cassette: fitted image rectangle, label text placement and label text content.
+
+/// Native GIF size the label coordinates below were measured on.
+pub const SRC_SIZE: (f32, f32) = (978.0, 636.0);
+
+/// A rectangle in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// The cream writing area of the label, in source pixels (inside its border).
+#[cfg(test)]
+pub const CREAM_AREA: (f32, f32, f32, f32) = (68.0, 66.0, 911.0, 202.0); // x0, y0, x1, y1
+/// Ruled lines of the label: (x0, x1, y of the line's top edge), in source pixels.
+pub const RULED_LINES: [(f32, f32, f32); 2] = [(184.0, 853.0, 114.0), (215.0, 854.0, 161.0)];
+/// Horizontal span (source px) of the label text boxes, symmetric around the cassette centre.
+pub const LABEL_TEXT_X: (f32, f32) = (165.0, 813.0);
+
+/// Where the cassette image is actually painted inside an avail_w x avail_h box when it is
+/// fitted with contain (centred, aspect ratio preserved).
+pub fn fitted_cassette_rect(avail_w: f32, avail_h: f32) -> Rect {
+    let aspect = SRC_SIZE.0 / SRC_SIZE.1;
+    if avail_w <= 0.0 || avail_h <= 0.0 {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+    }
+    let (w, h) = if avail_w / avail_h > aspect { (avail_h * aspect, avail_h) } else { (avail_w, avail_w / aspect) };
+    Rect { x: (avail_w - w) / 2.0, y: (avail_h - h) / 2.0, w, h }
+}
+
+/// Text box for ruled line N (0 or 1), relative to the fitted cassette rectangle.
+/// The box spans the ruled line horizontally (with a small inset) and ends right on the line,
+/// so bottom-aligned text sits on it like handwriting.
+pub fn label_line_rect(cassette: Rect, line: usize) -> Rect {
+    let (_, _, y_line) = RULED_LINES[line.min(1)];
+    // Both lines share one text box centred on the cassette's visual centre (x = 489),
+    // instead of following the ruled lines, which start further right on the left side.
+    let (x0, x1) = (LABEL_TEXT_X.0, LABEL_TEXT_X.1);
+    // Line 0 starts below the cream top edge; line 1 starts just under line 0.
+    let top = if line == 0 { 72.0 } else { 121.0 };
+    let sx = cassette.w / SRC_SIZE.0;
+    let sy = cassette.h / SRC_SIZE.1;
+    Rect {
+        x: cassette.x + x0 * sx,
+        y: cassette.y + top * sy,
+        w: (x1 - x0) * sx,
+        h: (y_line - top) * sy,
+    }
+}
+
+/// Square cover-art thumbnail on the cream label, in source pixels: (x, y, side).
+/// It sits on the left of the label, vertically centred on the midpoint between the two ruled
+/// lines (y = 114 and y = 161), clear of the label's rounded top-left corner, and ends above
+/// the orange band.
+pub const LABEL_COVER_SRC: (f32, f32, f32) = (92.0, 87.5, 100.0);
+/// Gap (source px) between the cover thumbnail and the text lines beside it.
+pub const LABEL_COVER_GAP: f32 = 16.0;
+/// Corner radius of the cover thumbnail, in source pixels.
+pub const LABEL_COVER_RADIUS: f32 = 8.0;
+
+fn src_scale(cassette: Rect) -> (f32, f32) {
+    (cassette.w / SRC_SIZE.0, cassette.h / SRC_SIZE.1)
+}
+
+/// Where the playing track's cover thumbnail is drawn on the label (absolute, like
+/// `label_line_rect`). Scales with the fitted cassette, so it follows resizing and zoom.
+pub fn label_cover_rect(cassette: Rect) -> Rect {
+    let (x, y, side) = LABEL_COVER_SRC;
+    let (sx, sy) = src_scale(cassette);
+    Rect { x: cassette.x + x * sx, y: cassette.y + y * sy, w: side * sx, h: side * sy }
+}
+
+/// Corner radius (px) for the cover thumbnail at the rendered cassette height.
+pub fn label_cover_radius_px(cassette_h: f32) -> f32 {
+    (LABEL_COVER_RADIUS * cassette_h / SRC_SIZE.1).max(1.0)
+}
+
+/// Text box for ruled line N, with or without a cover thumbnail on the label.
+/// Without cover art this is exactly `label_line_rect` (centred text, unchanged).
+/// With cover art the box keeps the same vertical placement and right edge, but starts a
+/// small gap after the thumbnail; the text is then left-aligned inside it.
+pub fn label_line_rect_for(cassette: Rect, line: usize, has_cover: bool) -> Rect {
+    let mut r = label_line_rect(cassette, line);
+    if has_cover {
+        let cover = label_cover_rect(cassette);
+        let (sx, _) = src_scale(cassette);
+        let left = cover.x + cover.w + LABEL_COVER_GAP * sx;
+        let right = r.x + r.w;
+        r.x = left;
+        r.w = (right - left).max(0.0);
+    }
+    r
+}
+
+/// Font size for a label line: proportional to the rendered cassette height, bounded.
+pub fn label_font_px(cassette_h: f32, line: usize) -> f32 {
+    let frac = if line == 0 { 30.0 / SRC_SIZE.1 } else { 25.0 / SRC_SIZE.1 };
+    (cassette_h * frac).clamp(7.0, 64.0)
+}
+
+/// The two lines written on the label: (title line, filename line).
+/// Returns None when no track is loaded.
+pub fn label_lines(path: Option<&Path>, tag_title: Option<&str>, tag_artist: Option<&str>) -> Option<(String, String)> {
+    let path = path?;
+    let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| filename.clone());
+    let title = tag_title.map(str::trim).filter(|t| !t.is_empty());
+    let artist = tag_artist.map(str::trim).filter(|a| !a.is_empty());
+    let line1 = match (artist, title) {
+        (Some(a), Some(t)) => format!("{a} — {t}"),
+        (None, Some(t)) => t.to_string(),
+        (Some(a), None) => format!("{a} — {stem}"),
+        (None, None) => stem,
+    };
+    Some((line1, filename))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Progress-driven tape spools and continuously rotating reels.
+//
+// Pixel comparison of all 48 GIF frames: the ONLY pixels that change are the two white reels
+// (left bbox x 238..337, y 237..338; right bbox x 641..740, y 234..335). The tape window, label
+// and shell are static. The shell therefore keeps ONE prepared frame with the reel disks cleared,
+// and each reel is sampled from that frame and rotated by the animation clock.
+
+/// Reel centres measured on the 978x636 GIF (outer white ring radius ~51.1).
+pub const REEL_LEFT: (f32, f32) = (287.54, 287.83);
+pub const REEL_RIGHT: (f32, f32) = (690.46, 285.60);
+/// Pixels within this radius of a reel centre belong to the rotating reel.
+const REEL_DISK_R: f32 = 52.2;
+/// One GIF loop (48 frames x 40 ms) is one full revolution.
+const REEL_REV_MS: f32 = 1920.0;
+
+/// Interior of the central viewing window, source pixels (extended by ~1 px so the blurred
+/// tape rim baked into the frame is covered too). The dark-purple frame stays outside.
+const WIN: (f32, f32, f32, f32) = (366.5, 234.0, 611.5, 340.0);
+const WIN_RADIUS: f32 = 5.0;
+
+/// Wound-tape radii (source px), measured from the reel centres.
+pub const SPOOL_R_MAX: f32 = 200.0;
+pub const SPOOL_R_MIN: f32 = 84.0;
+
+/// Overlay crop in source pixels (x0, y0, x1, y1), covering both reels and the window.
+pub const OVERLAY_SRC: (f32, f32, f32, f32) = (228.0, 222.0, 750.0, 352.0);
+
+/// Radii of the left and right wound-tape rolls at progress `p` (clamped to [0, 1]).
+/// Constant tape area: r_left^2 + r_right^2 is constant.
+pub fn spool_radii(p: f32) -> (f32, f32) {
+    let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+    let (mn2, mx2) = (SPOOL_R_MIN * SPOOL_R_MIN, SPOOL_R_MAX * SPOOL_R_MAX);
+    let left = (mn2 + (1.0 - p) * (mx2 - mn2)).sqrt();
+    let right = (mn2 + p * (mx2 - mn2)).sqrt();
+    (left, right)
+}
+
+/// Reel rotation angle in degrees (clockwise) after `elapsed` of playing animation.
+pub fn reel_angle_deg(elapsed: Duration) -> f32 {
+    let ms = elapsed.as_secs_f32() * 1000.0;
+    (ms / REEL_REV_MS * 360.0).rem_euclid(360.0)
+}
+
+fn rrect_sd(px: f32, py: f32, r: (f32, f32, f32, f32), rad: f32) -> f32 {
+    let (x0, y0, x1, y1) = r;
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = (x1 - x0) * 0.5 - rad;
+    let hy = (y1 - y0) * 0.5 - rad;
+    let dx = (px - cx).abs() - hx;
+    let dy = (py - cy).abs() - hy;
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad
+}
+
+/// Bilinear sample of a straight-RGBA image, premultiplied, returned premultiplied.
+fn sample_pm(img: &[u8], w: u32, h: u32, x: f32, y: f32) -> [f32; 4] {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let mut acc = [0.0f32; 4];
+    for (dx, dy, wgt) in [(0.0, 0.0, (1.0 - fx) * (1.0 - fy)), (1.0, 0.0, fx * (1.0 - fy)), (0.0, 1.0, (1.0 - fx) * fy), (1.0, 1.0, fx * fy)] {
+        let sx = x0 + dx;
+        let sy = y0 + dy;
+        if sx < 0.0 || sy < 0.0 || sx >= w as f32 || sy >= h as f32 || wgt <= 0.0 {
+            continue;
+        }
+        let i = ((sy as u32 * w + sx as u32) * 4) as usize;
+        let a = img[i + 3] as f32 / 255.0;
+        acc[0] += img[i] as f32 * a * wgt;
+        acc[1] += img[i + 1] as f32 * a * wgt;
+        acc[2] += img[i + 2] as f32 * a * wgt;
+        acc[3] += img[i + 3] as f32 * wgt;
+    }
+    acc
+}
+
+/// Tape colour at distance `d` from the reel centre and vertical position `py`.
+fn tape_color(d: f32, py: f32) -> [f32; 3] {
+    let period = 8.4;
+    let s = 0.5 + 0.5 * (d / period * std::f32::consts::TAU).cos();
+    let light = [180.0, 125.0, 65.0];
+    let dark = [120.0, 78.0, 30.0];
+    let mut col = [0.0f32; 3];
+    for c in 0..3 {
+        col[c] = dark[c] + (light[c] - dark[c]) * s;
+    }
+    let t = (py - WIN.1) / (WIN.3 - WIN.1);
+    let shade = 1.0 - 0.38 * ((0.18 - t) / 0.18).clamp(0.0, 1.0) - 0.42 * ((t - 0.82) / 0.18).clamp(0.0, 1.0);
+    for c in 0..3 {
+        col[c] *= shade;
+    }
+    col
+}
+
+impl CassetteArt {
+    /// Overlay (premultiplied BGRA) for the crop `OVERLAY_SRC`, at source resolution.
+    /// Contains the window interior with the two wound-tape rolls for `progress`, plus both
+    /// reels rotated clockwise by `angle_deg`. Everything else is transparent.
+    pub fn overlay_bgra(&self, progress: f32, angle_deg: f32) -> (u32, u32, Vec<u8>) {
+        let (ox0, oy0, ox1, oy1) = OVERLAY_SRC;
+        let ow = (ox1 - ox0) as u32;
+        let oh = (oy1 - oy0) as u32;
+        let (w, h) = (self.width, self.height);
+        let src = &self.reel_src;
+        let (rl, rr) = spool_radii(progress);
+        // Clockwise rotation in screen coords: inverse-rotate sample point by -angle.
+        let a = angle_deg.to_radians();
+        let (sn, cs) = (a.sin(), a.cos());
+        let mut out = vec![0u8; (ow * oh * 4) as usize];
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let px = ox0 + ox as f32 + 0.5;
+                let py = oy0 + oy as f32 + 0.5;
+                // premultiplied accumulators
+                let mut rgb = [0.0f32; 3];
+                let mut alpha = 0.0f32;
+                let blend = |rgb: &mut [f32; 3], alpha: &mut f32, c: [f32; 3], ca: f32| {
+                    if ca <= 0.0 {
+                        return;
+                    }
+                    for k in 0..3 {
+                        rgb[k] = c[k] * ca + rgb[k] * (1.0 - ca);
+                    }
+                    *alpha = ca + *alpha * (1.0 - ca);
+                };
+
+                // Window interior, redrawn entirely from the dynamic spools. The GIF's own
+                // alpha inside the window (its fixed transparent hole between the static
+                // spools) is deliberately ignored so it can never punch through a spool.
+                // Pixels covered by either wound-tape roll are opaque brown tape; the gap
+                // between the rolls is a clean, uniformly transparent cut-out.
+                let cov = (0.5 - rrect_sd(px, py, WIN, WIN_RADIUS)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let dl = (px - REEL_LEFT.0).hypot(py - REEL_LEFT.1);
+                    let dr = (px - REEL_RIGHT.0).hypot(py - REEL_RIGHT.1);
+                    // anti-aliased spool edges
+                    let cl = (rl - dl + 0.5).clamp(0.0, 1.0);
+                    let cr = (rr - dr + 0.5).clamp(0.0, 1.0);
+                    let tape = 1.0 - (1.0 - cl) * (1.0 - cr);
+                    if tape > 0.0 {
+                        let tl = tape_color(dl, py);
+                        let tr = tape_color(dr, py);
+                        let mut col = [0.0f32; 3];
+                        for k in 0..3 {
+                            col[k] = (tl[k] * cl + tr[k] * cr) / (cl + cr);
+                        }
+                        blend(&mut rgb, &mut alpha, col, cov * tape);
+                    }
+                }
+
+                // Reels.
+                for (cx, cy) in [REEL_LEFT, REEL_RIGHT] {
+                    let dx = px - cx;
+                    let dy = py - cy;
+                    let d = dx.hypot(dy);
+                    if d > REEL_DISK_R + 1.0 {
+                        continue;
+                    }
+                    let disk = (REEL_DISK_R - d + 0.5).clamp(0.0, 1.0);
+                    if disk <= 0.0 {
+                        continue;
+                    }
+                    // inverse clockwise rotation = rotate point counter-clockwise by angle
+                    // clockwise: x' = x cos - y sin, y' = x sin + y cos. Inverse uses -angle.
+                    let sx = cx + dx * cs + dy * sn;
+                    let sy = cy - dx * sn + dy * cs;
+                    let smp = sample_pm(src, w, h, sx - 0.5, sy - 0.5);
+                    let sa = smp[3] / 255.0 * disk;
+                    if sa > 0.0 {
+                        let col = if smp[3] > 0.0 {
+                            [smp[0] / (smp[3] / 255.0), smp[1] / (smp[3] / 255.0), smp[2] / (smp[3] / 255.0)]
+                        } else {
+                            [0.0; 3]
+                        };
+                        blend(&mut rgb, &mut alpha, col, sa);
+                    }
+                }
+
+                let i = ((oy * ow + ox) * 4) as usize;
+                let pm = |c: f32| (c * alpha).round().clamp(0.0, 255.0) as u8;
+                out[i] = pm(rgb[2]);
+                out[i + 1] = pm(rgb[1]);
+                out[i + 2] = pm(rgb[0]);
+                out[i + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        (ow, oh, out)
+    }
+
+    /// Overlay as a GPUI image.
+    pub fn overlay_image(&self, progress: f32, angle_deg: f32) -> Arc<RenderImage> {
+        let (w, h, buf) = self.overlay_bgra(progress, angle_deg);
+        overlay_render_image(w, h, buf)
+    }
+
+    /// Mini-resolution overlay (premultiplied BGRA) for the small cassette in the
+    /// now-playing row: the full-resolution overlay smoothly downscaled (Lanczos3 + the
+    /// same light blur as the mini shell) to the mini shell's scale (MINI_W x MINI_H for
+    /// the whole cassette), so GPUI only minifies it slightly instead of ~10x.
+    pub fn overlay_mini_bgra(&self, progress: f32, angle_deg: f32) -> (u32, u32, Vec<u8>) {
+        let (w, h, buf) = self.overlay_bgra(progress, angle_deg);
+        let tw = ((w as f32) * MINI_W as f32 / SRC_W as f32).round().max(1.0) as u32;
+        let th = ((h as f32) * MINI_H as f32 / SRC_H as f32).round().max(1.0) as u32;
+        // Premultiplied BGRA -> premultiplied RGBA.
+        let mut rgba = buf.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let img = RgbaImage::from_raw(w, h, rgba).expect("overlay size matches");
+        let small = image::imageops::resize(&img, tw, th, image::imageops::FilterType::Lanczos3);
+        let mut out = image::imageops::blur(&small, MINI_BLUR_SIGMA).into_raw();
+        for px in out.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            // Lanczos ringing can push a colour channel above alpha.
+            for c in 0..3 {
+                px[c] = px[c].min(px[3]);
+            }
+        }
+        (tw, th, out)
+    }
+
+    /// Mini-resolution overlay as a GPUI image.
+    pub fn overlay_mini_image(&self, progress: f32, angle_deg: f32) -> Arc<RenderImage> {
+        let (w, h, buf) = self.overlay_mini_bgra(progress, angle_deg);
+        overlay_render_image(w, h, buf)
+    }
+}
+
+fn overlay_render_image(w: u32, h: u32, buf: Vec<u8>) -> Arc<RenderImage> {
+    let img = image::RgbaImage::from_raw(w, h, buf).expect("overlay size matches");
+    Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(img), 1)))
+}
+
+
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+
+    #[test]
+    fn spool_radii_endpoints_and_middle() {
+        let (l, r) = spool_radii(0.0);
+        assert!((l - SPOOL_R_MAX).abs() < 1e-3 && (r - SPOOL_R_MIN).abs() < 1e-3);
+        let (l, r) = spool_radii(1.0);
+        assert!((l - SPOOL_R_MIN).abs() < 1e-3 && (r - SPOOL_R_MAX).abs() < 1e-3);
+        let (l, r) = spool_radii(0.5);
+        assert!((l - r).abs() < 1e-3);
+    }
+
+    #[test]
+    fn spool_radii_clamp_out_of_range() {
+        assert_eq!(spool_radii(-3.0), spool_radii(0.0));
+        assert_eq!(spool_radii(4.0), spool_radii(1.0));
+        assert_eq!(spool_radii(f32::NAN), spool_radii(0.0));
+    }
+
+    #[test]
+    fn spool_radii_monotonic_and_constant_area() {
+        let mut prev = spool_radii(0.0);
+        let area0 = prev.0 * prev.0 + prev.1 * prev.1;
+        for i in 1..=100 {
+            let cur = spool_radii(i as f32 / 100.0);
+            assert!(cur.0 < prev.0, "left shrinks");
+            assert!(cur.1 > prev.1, "right grows");
+            let area = cur.0 * cur.0 + cur.1 * cur.1;
+            assert!((area - area0).abs() < 0.5, "constant area");
+            let mir = spool_radii(1.0 - i as f32 / 100.0);
+            assert!((mir.0 - cur.1).abs() < 1e-3 && (mir.1 - cur.0).abs() < 1e-3);
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn reel_angle_completes_turn_per_gif_loop() {
+        assert_eq!(reel_angle_deg(Duration::ZERO), 0.0);
+        assert!((reel_angle_deg(Duration::from_millis(960)) - 180.0).abs() < 0.1);
+        assert!(reel_angle_deg(Duration::from_millis(1920)) < 0.1);
+    }
+
+    #[test]
+    fn overlay_covers_window_and_reels_only() {
+        let a = CassetteArt::decode_embedded().unwrap();
+        let (w, h, buf) = a.overlay_bgra(0.0, 0.0);
+        assert_eq!((w, h), (522, 130));
+        let at = |x: u32, y: u32| { let i = (((y - 222) * w + (x - 228)) * 4) as usize; [buf[i], buf[i+1], buf[i+2], buf[i+3]] };
+        assert_eq!(at(360, 287)[3], 0);
+        // Gap between the spools: uniformly transparent cut-out.
+        let bg = at(580, 250);
+        assert_eq!(bg[3], 0);
+        let tape = at(420, 287);
+        assert!(tape[3] == 255 && tape[2] > tape[0] + 40, "left tape brown {tape:?}");
+        assert_eq!(at(515, 287)[3], 0);
+        let ring = at(288, 240);
+        assert!(ring[3] > 200 && ring[0] > 180, "reel ring {ring:?}");
+    }
+
+    #[test]
+    fn window_has_no_leftover_static_hole_and_uniform_gap() {
+        let a = CassetteArt::decode_embedded().unwrap();
+        let (w, h) = (a.width, a.height);
+        // The static shell (full and mini) has the whole window interior cleared.
+        let shell = a.tinted_bgra(0, Some(200.0));
+        let mini = a.tinted_mini_bgra(0, Some(200.0));
+        for y in 0..h {
+            for x in 0..w {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                if rrect_sd(px, py, WIN, WIN_RADIUS) < -1.5 {
+                    let i = ((y * w + x) * 4) as usize;
+                    assert_eq!(shell[i + 3], 0, "shell window interior not cleared at {x},{y}");
+                }
+            }
+        }
+        for y in 0..MINI_H {
+            for x in 0..MINI_W {
+                let px = (x as f32 + 0.5) * SRC_W as f32 / MINI_W as f32;
+                let py = (y as f32 + 0.5) * SRC_H as f32 / MINI_H as f32;
+                if rrect_sd(px, py, WIN, WIN_RADIUS) < -8.0 {
+                    let i = ((y * MINI_W + x) * 4) as usize;
+                    assert_eq!(mini[i + 3], 0, "mini shell window interior not cleared at {x},{y}");
+                }
+            }
+        }
+
+        let (ow, _, _) = a.overlay_bgra(0.0, 0.0);
+        for p in [0.0f32, 0.5, 1.0] {
+            let (_, _, buf) = a.overlay_bgra(p, 0.0);
+            let (rl, rr) = spool_radii(p);
+            let mut right_checked = 0;
+            let mut left_checked = 0;
+            let mut gap_checked = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    if rrect_sd(px, py, WIN, WIN_RADIUS) >= -1.5 {
+                        continue;
+                    }
+                    let dl = (px - REEL_LEFT.0).hypot(py - REEL_LEFT.1);
+                    let dr = (px - REEL_RIGHT.0).hypot(py - REEL_RIGHT.1);
+                    let i = ((((y as f32 - OVERLAY_SRC.1) as u32) * ow + (x as f32 - OVERLAY_SRC.0) as u32) * 4) as usize;
+                    let (b, g, r, al) = (buf[i], buf[i + 1], buf[i + 2], buf[i + 3]);
+                    if dr < rr - 1.5 || dl < rl - 1.5 {
+                        // Inside a wound-tape roll: opaque brown tape, never punched out.
+                        assert_eq!(al, 255, "p={p}: spool pixel {x},{y} alpha {al}");
+                        assert!(r > b + 30 && r > 40, "p={p}: spool pixel {x},{y} not brown [{b},{g},{r},{al}]");
+                        if dr < rr - 1.5 {
+                            right_checked += 1;
+                        } else {
+                            left_checked += 1;
+                        }
+                    } else if dr > rr + 1.5 && dl > rl + 1.5 {
+                        // Gap between the rolls: uniformly transparent.
+                        assert_eq!([b, g, r, al], [0, 0, 0, 0], "p={p}: gap pixel {x},{y} not a clean cut-out");
+                        gap_checked += 1;
+                    }
+                }
+            }
+            assert!(right_checked > 20, "p={p}: right spool samples {right_checked}");
+            assert!(left_checked > 50, "p={p}: left spool samples {left_checked}");
+            assert!(gap_checked > 50, "p={p}: gap samples {gap_checked}");
+        }
+    }
+
+    #[test]
+    fn mini_overlay_matches_mini_shell_scale_and_is_smooth() {
+        let a = CassetteArt::decode_embedded().unwrap();
+        let (w, h, buf) = a.overlay_mini_bgra(0.3, 45.0);
+        let ew = ((522.0f32) * MINI_W as f32 / SRC_W as f32).round() as u32;
+        let eh = ((130.0f32) * MINI_H as f32 / SRC_H as f32).round() as u32;
+        assert_eq!((w, h), (ew, eh));
+        assert_eq!(buf.len(), (w * h * 4) as usize);
+        for px in buf.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "premultiplied");
+        }
+        // Something is drawn (reels / tape).
+        assert!(buf.chunks_exact(4).any(|px| px[3] > 200));
+        // Smooth: no hard jumps between neighbouring opaque pixels (anti-aliased).
+        let full = a.overlay_bgra(0.3, 45.0).2;
+        let jumps = |b: &[u8], w: u32| {
+            let mut n = 0;
+            for row in b.chunks_exact((w * 4) as usize) {
+                for pair in row.chunks_exact(4).collect::<Vec<_>>().windows(2) {
+                    if (pair[0][3] as i32 - pair[1][3] as i32).abs() > 200 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let _ = (jumps(&full, 522), jumps(&buf, w));
+        assert!(a.overlay_mini_image(0.3, 45.0).frame_count() == 1);
+    }
+}

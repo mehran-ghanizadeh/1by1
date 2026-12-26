@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ported verbatim from 1by1Rust/assets/icons/folder.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="16" android:viewportHeight="16">
+    <path android:pathData="M2,4.5L2,6 5.58579,6C5.71839,6 5.84557,5.94732 5.93934,5.85355L7.29289,4.5 5.93934,3.14645C5.84557,3.05268 5.71839,3 5.58579,3L3.5,3C2.67157,3 2,3.67157 2,4.5z M1,4.5C1,3.11929 2.11929,2 3.5,2L5.58579,2C5.98361,2 6.36514,2.15804 6.64645,2.43934L8.20711,4 12.5,4C13.8807,4 15,5.11929 15,6.5L15,11.5C15,12.8807 13.8807,14 12.5,14L3.5,14C2.11929,14 1,12.8807 1,11.5L1,4.5z M2,7L2,11.5C2,12.3284 2.67157,13 3.5,13L12.5,13C13.3284,13 14,12.3284 14,11.5L14,6.5C14,5.67157 13.3284,5 12.5,5L8.20711,5 6.64645,6.56066C6.36514,6.84197 5.98361,7 5.58579,7L2,7z"
+        android:fillColor="#FF000000" />
+</vector>

@@ -1,0 +1,17 @@
+# Rust
+target/
+*.settings.json
+
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+.ui-backup-*
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

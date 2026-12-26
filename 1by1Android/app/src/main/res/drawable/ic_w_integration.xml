@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ported verbatim from 1by1Rust/assets/icons/integration.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="16" android:viewportHeight="16">
+    <path android:pathData="M2,2 H7 V7 H2 Z M3.2,3.2 V5.8 H5.8 V3.2 Z"
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd" />
+    <path android:pathData="M9,2 H14 V7 H9 Z M10.2,3.2 V5.8 H12.8 V3.2 Z"
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd" />
+    <path android:pathData="M2,9 H7 V14 H2 Z M3.2,10.2 V12.8 H5.8 V10.2 Z"
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd" />
+    <path android:pathData="M9,9 H14 V14 H9 Z M10.2,10.2 V12.8 H12.8 V10.2 Z"
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd" />
+</vector>

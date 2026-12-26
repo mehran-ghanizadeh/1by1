@@ -1,0 +1,513 @@
+package com.onebyone.player
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
+import com.onebyone.player.audio.PlayerController
+import com.onebyone.player.data.AudioTagReader
+import com.onebyone.player.data.FolderRepository
+import com.onebyone.player.data.IncomingAudioIntentResolver
+import com.onebyone.player.data.IncomingAudioItem
+import com.onebyone.player.data.FolderScanResult
+import com.onebyone.player.model.BreadcrumbSegment
+import com.onebyone.player.model.PlayerSettings
+import com.onebyone.player.model.TrackDetails
+import com.onebyone.player.model.TrackItem
+import com.onebyone.player.ui.MainScreen
+import com.onebyone.player.ui.theme.OneByOneFonts
+import com.onebyone.player.ui.theme.OneByOneTheme
+import com.onebyone.player.ui.theme.OneByOneThemes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var folderRepository: FolderRepository
+    private lateinit var playerController: PlayerController
+
+    private var settingsState by mutableStateOf(PlayerSettings())
+    private var scanResultState by mutableStateOf(
+        FolderScanResult(
+            currentPathOrUri = "",
+            isSaf = false,
+            breadcrumbs = emptyList(),
+            parentPathOrUri = null,
+            folders = emptyList(),
+            tracks = emptyList(),
+        )
+    )
+    private var activeTrackDetailsState by mutableStateOf<TrackDetails?>(null)
+    private var hasStoragePermissionState by mutableStateOf(false)
+    private var safStack: List<BreadcrumbSegment> = emptyList()
+    private var metadataJob: Job? = null
+    private var folderLoadJob: Job? = null
+    private lateinit var incomingResolver: IncomingAudioIntentResolver
+    /** Incoming "Open with"/"Share" intent whose folder could not be resolved yet (e.g. waiting for storage permission). */
+    private var deferredIncomingIntent: Intent? = null
+    private var revealTrackIdState by mutableStateOf<String?>(null)
+    private var revealRequestState by mutableStateOf(0)
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasStoragePermissionState = checkAudioStoragePermission()
+        val deferred = deferredIncomingIntent
+        if (deferred != null && hasStoragePermissionState) {
+            deferredIncomingIntent = null
+            handleIncomingIntent(deferred, markConsumed = false)
+        } else if (hasStoragePermissionState && !scanResultState.isSaf) {
+            val target = settingsState.lastFolderPath.ifBlank { folderRepository.defaultStartDirectory() }
+            loadFileSystemFolder(target)
+        }
+    }
+
+    private val safTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            } catch (_: Throwable) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            safStack = emptyList()
+            updateSettings { copy(lastSafTreeUri = uri.toString()) }
+            loadSafFolder(uri.toString(), emptyList())
+        }
+    }
+
+    private val soundFontPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            } catch (_: Throwable) {
+            }
+            val app = application as OneByOneApplication
+            lifecycleScope.launch {
+                val validName = withContext(Dispatchers.IO) {
+                    app.soundFontManager.validateSoundFontUri(uri)
+                }
+                if (validName != null) {
+                    app.soundFontManager.setSoundFontUri(uri.toString())
+                    updateSettings {
+                        copy(soundFontUri = uri.toString(), soundFontName = validName)
+                    }
+                    Toast.makeText(this@MainActivity, "SoundFont loaded: $validName", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "Selected file is not a valid .sf2 SoundFont", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val app = application as OneByOneApplication
+        folderRepository = FolderRepository(this)
+        incomingResolver = IncomingAudioIntentResolver(this)
+        settingsState = app.settingsRepository.load()
+        hasStoragePermissionState = checkAudioStoragePermission()
+
+        playerController = PlayerController(this) { mutator ->
+            updateSettings(mutator)
+        }
+        playerController.initialize(settingsState)
+
+        if (settingsState.lastSafTreeUri.isNotBlank()) {
+            loadSafFolder(settingsState.lastSafTreeUri, emptyList())
+        } else {
+            val startPath = settingsState.lastFolderPath.ifBlank { folderRepository.defaultStartDirectory() }
+            loadFileSystemFolder(startPath)
+        }
+
+        if (!hasStoragePermissionState) {
+            requestStorageAndNotificationPermissions()
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        }
+
+        // Don't replay an already-handled launch intent after recreation (e.g. rotation).
+        val alreadyConsumed = intent?.getBooleanExtra(EXTRA_INCOMING_CONSUMED, false) == true
+        if (!(savedInstanceState != null && alreadyConsumed)) {
+            handleIncomingIntent(intent)
+        }
+
+        setContent {
+            val playback by playerController.state.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val activePalette = remember(settingsState.themeName, systemDark) {
+                OneByOneThemes.resolve(settingsState.themeName, systemDark)
+            }
+
+            LaunchedEffect(activePalette.isDark) {
+                val style = if (activePalette.isDark) {
+                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+
+            val fontFamily = remember(settingsState.englishFont, settingsState.persianFont) {
+                OneByOneFonts.buildCombinedFontFamily(
+                    context = this,
+                    englishFont = settingsState.englishFont,
+                    persianFont = settingsState.persianFont,
+                )
+            }
+
+            OneByOneTheme(
+                themeName = settingsState.themeName,
+                fontFamily = fontFamily,
+                uiScale = settingsState.uiScale,
+            ) {
+                MainScreen(
+                    settings = settingsState,
+                    playback = playback,
+                    breadcrumbs = scanResultState.breadcrumbs,
+                    canNavigateUp = scanResultState.parentPathOrUri != null,
+                    folders = scanResultState.folders,
+                    tracks = scanResultState.tracks,
+                    isSafMode = scanResultState.isSaf,
+                    hasStoragePermission = hasStoragePermissionState,
+                    activeTrackDetails = activeTrackDetailsState,
+                    revealTrackId = revealTrackIdState,
+                    revealRequest = revealRequestState,
+                    onNavigateUp = {
+                        val parent = scanResultState.parentPathOrUri ?: return@MainScreen
+                        if (scanResultState.isSaf) {
+                            val newStack = if (safStack.size > 1) safStack.dropLast(1) else safStack
+                            loadSafFolder(parent, newStack)
+                        } else {
+                            loadFileSystemFolder(parent)
+                        }
+                    },
+                    onBreadcrumbClick = { seg ->
+                        if (seg.isSaf) {
+                            val idx = safStack.indexOfFirst { it.pathOrUri == seg.pathOrUri }
+                            val newStack = if (idx >= 0) safStack.take(idx + 1) else listOf(seg)
+                            loadSafFolder(seg.pathOrUri, newStack)
+                        } else {
+                            loadFileSystemFolder(seg.pathOrUri)
+                        }
+                    },
+                    onFolderClick = { folder ->
+                        if (folder.isSaf) {
+                            val nextStack = safStack + BreadcrumbSegment(folder.name, folder.pathOrUri, isSaf = true)
+                            loadSafFolder(folder.pathOrUri, nextStack)
+                        } else {
+                            loadFileSystemFolder(folder.pathOrUri)
+                        }
+                    },
+                    onTrackClick = { index ->
+                        playerController.playTracks(scanResultState.tracks, index)
+                    },
+                    onTrackPlayNext = { track ->
+                        playerController.playNextInQueue(track)
+                    },
+                    onTrackShare = { track -> shareTrack(track) },
+                    onTrackRename = { track, newName -> renameTrack(track, newName) },
+                    onTrackDelete = { track -> deleteTrack(track) },
+                    onRequestTrackDetails = { track -> openTrackDetails(track) },
+                    onDismissTrackDetails = { activeTrackDetailsState = null },
+                    onTogglePlayPause = { playerController.togglePlayPause() },
+                    onStop = { playerController.stop() },
+                    onNext = { playerController.next() },
+                    onPrevious = { playerController.previous() },
+                    onSeekTo = { playerController.seekTo(it) },
+                    onVolumeChange = { playerController.setVolume(it) },
+                    onToggleMute = { playerController.toggleMute() },
+                    onCycleRepeat = { playerController.cycleRepeatMode() },
+                    onToggleShuffle = { playerController.toggleShuffle() },
+                    onToggleEq = { playerController.setEqEnabled(it) },
+                    onEqBandChange = { idx, db -> playerController.setEqBand(idx, db) },
+                    onEqPresetSelect = { playerController.applyEqPreset(it) },
+                    onEqReset = { playerController.resetEq() },
+                    onSpeedChange = { s -> playerController.setSpeedAndPitch(s, playback.pitch) },
+                    onPitchChange = { p -> playerController.setSpeedAndPitch(playback.speed, p) },
+                    onResetSpeedPitch = { playerController.setSpeedAndPitch(1.0f, 1.0f) },
+                    onSelectTheme = { name -> updateSettings { copy(themeName = name) } },
+                    onSelectEnglishFont = { font -> updateSettings { copy(englishFont = font) } },
+                    onSelectPersianFont = { font -> updateSettings { copy(persianFont = font) } },
+                    onUiScaleChange = { scale -> updateSettings { copy(uiScale = scale.coerceIn(0.8f, 1.4f)) } },
+                    onPickSafFolder = { safTreeLauncher.launch(null) },
+                    onResetToMusicFolder = {
+                        updateSettings { copy(lastSafTreeUri = "") }
+                        loadFileSystemFolder(folderRepository.defaultStartDirectory())
+                    },
+                    onRequestStoragePermission = { requestStorageAndNotificationPermissions() },
+                    onPickSoundFont = { soundFontPickerLauncher.launch(arrayOf("*/*")) },
+                    onResetSoundFont = {
+                        app.soundFontManager.setSoundFontUri("")
+                        updateSettings { copy(soundFontUri = "", soundFontName = "") }
+                        Toast.makeText(this, "Using built-in GM Synth", Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onDestroy() {
+        metadataJob?.cancel()
+        playerController.release()
+        super.onDestroy()
+    }
+
+    private fun shareTrack(track: TrackItem) {
+        try {
+            val shareUri: Uri = if (track.filePath != null) {
+                FileProvider.getUriForFile(
+                    this,
+                    "${applicationContext.packageName}.fileprovider",
+                    File(track.filePath),
+                )
+            } else {
+                Uri.parse(track.uri)
+            }
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "audio/*"
+                putExtra(Intent.EXTRA_STREAM, shareUri)
+                putExtra(Intent.EXTRA_SUBJECT, track.displayName)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(sendIntent, "Share audio"))
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Unable to share: ${t.message ?: "error"}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun renameTrack(track: TrackItem, newName: String) {
+        lifecycleScope.launch {
+            val result = folderRepository.renameTrack(track, newName)
+            result.onSuccess { renamed ->
+                val updatedTracks = scanResultState.tracks
+                    .map { if (it.id == track.id) renamed else it }
+                    .sortedBy { it.displayName.lowercase() }
+                scanResultState = scanResultState.copy(tracks = updatedTracks)
+                playerController.updateTrackAfterRename(track.id, renamed)
+                Toast.makeText(this@MainActivity, "Renamed to ${renamed.displayName}", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(this@MainActivity, err.message ?: "Rename failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun deleteTrack(track: TrackItem) {
+        lifecycleScope.launch {
+            val result = folderRepository.deleteTrack(track)
+            result.onSuccess {
+                val updatedTracks = scanResultState.tracks.filterNot { it.id == track.id }
+                scanResultState = scanResultState.copy(tracks = updatedTracks)
+                playerController.removeTrackFromQueue(track.id)
+                Toast.makeText(this@MainActivity, "Deleted ${track.displayName}", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(this@MainActivity, err.message ?: "Delete failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openTrackDetails(track: TrackItem) {
+        lifecycleScope.launch {
+            val details = withContext(Dispatchers.IO) {
+                AudioTagReader.readFullDetails(this@MainActivity, track)
+            }
+            activeTrackDetailsState = details
+        }
+    }
+
+    /**
+     * Handles "Open with" (ACTION_VIEW) and "Share to 1by1" (ACTION_SEND / ACTION_SEND_MULTIPLE).
+     * Opens the file's parent folder in the browser when it can be resolved, and starts playback
+     * immediately. Playback goes through PlayerController, which queues the request until the
+     * MediaController is connected, so cold launches never drop the intent.
+     */
+    private fun handleIncomingIntent(intent: Intent?, markConsumed: Boolean = true) {
+        if (intent == null || !incomingResolver.isIncomingAudioIntent(intent)) return
+        if (markConsumed) intent.putExtra(EXTRA_INCOMING_CONSUMED, true)
+        lifecycleScope.launch {
+            val allowLookup = checkAudioStoragePermission()
+            val resolution = withContext(Dispatchers.IO) {
+                incomingResolver.resolve(intent, allowMediaStoreLookup = allowLookup)
+            }
+            if (resolution == null || resolution.items.isEmpty()) {
+                Toast.makeText(this@MainActivity, "No audio file found in the request", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val parent = resolution.parentFolder
+            if (parent != null) {
+                deferredIncomingIntent = null
+                openFolderAndPlayIncoming(parent, resolution.items, resolution.startIndex)
+            } else {
+                // Parent folder unknown or not accessible (opaque content:// URI, e.g. a messenger cache):
+                // still play the received item(s) directly.
+                playIncomingItemsDirectly(resolution.items)
+                if (!allowLookup && resolution.items.any { it.localFile == null }) {
+                    // Retry folder resolution once the user grants storage permission.
+                    deferredIncomingIntent = Intent(intent).apply { action = intent.action }
+                }
+            }
+        }
+    }
+
+    private suspend fun openFolderAndPlayIncoming(parent: File, items: List<IncomingAudioItem>, startIndex: Int) {
+        metadataJob?.cancel()
+        folderLoadJob?.cancel()
+        val res = folderRepository.scanFileSystemFolder(parent.absolutePath)
+        safStack = emptyList()
+        scanResultState = res
+        updateSettings { copy(lastFolderPath = res.currentPathOrUri, lastSafTreeUri = "") }
+        enrichTracksInBackground(res)
+
+        val tracks = res.tracks
+        val paths = tracks.map { it.filePath }
+        val names = tracks.map { it.displayName }
+        val first = items[startIndex.coerceIn(0, items.lastIndex)]
+        val idx = IncomingAudioIntentResolver.indexOfTrackInFolder(
+            paths, names, first.localFile?.absolutePath, first.displayName,
+        )
+        if (idx >= 0) {
+            // Same behaviour as tapping the track: the whole folder becomes the queue.
+            playerController.playTracks(tracks, idx)
+            revealTrack(tracks[idx].id)
+        } else {
+            val t = first.toTrackItem()
+            playerController.playSingleExternal(t)
+            enrichIncoming(t)
+        }
+    }
+
+    private fun playIncomingItemsDirectly(items: List<IncomingAudioItem>) {
+        val tracks = items.map { it.toTrackItem() }
+        if (tracks.isEmpty()) return
+        playerController.playTracks(tracks, 0)
+        tracks.forEach { enrichIncoming(it) }
+    }
+
+    private fun enrichIncoming(track: TrackItem) {
+        lifecycleScope.launch {
+            val enriched = folderRepository.enrichTrackMetadata(track)
+            playerController.updateTrackMetadataInQueue(enriched)
+        }
+    }
+
+    private fun revealTrack(trackId: String) {
+        revealTrackIdState = trackId
+        revealRequestState += 1
+    }
+
+    private fun loadFileSystemFolder(path: String) {
+        metadataJob?.cancel()
+        folderLoadJob?.cancel()
+        folderLoadJob = lifecycleScope.launch {
+            val res = folderRepository.scanFileSystemFolder(path)
+            scanResultState = res
+            updateSettings { copy(lastFolderPath = res.currentPathOrUri, lastSafTreeUri = "") }
+            enrichTracksInBackground(res)
+        }
+    }
+
+    private fun loadSafFolder(treeUri: String, stack: List<BreadcrumbSegment>) {
+        metadataJob?.cancel()
+        folderLoadJob?.cancel()
+        folderLoadJob = lifecycleScope.launch {
+            val res = folderRepository.scanSafFolder(treeUri, stack)
+            safStack = res.breadcrumbs
+            scanResultState = res
+            enrichTracksInBackground(res)
+        }
+    }
+
+    private fun enrichTracksInBackground(scan: FolderScanResult) {
+        val currentFolder = scan.currentPathOrUri
+        metadataJob = lifecycleScope.launch {
+            val mutable = scan.tracks.toMutableList()
+            for (i in mutable.indices) {
+                val item = mutable[i]
+                if (item.durationMs > 0L && item.bitrateKbps > 0 && item.artist.isNotEmpty()) continue
+                val enriched = folderRepository.enrichTrackMetadata(item)
+                if (enriched != item && scanResultState.currentPathOrUri == currentFolder) {
+                    mutable[i] = enriched
+                    scanResultState = scanResultState.copy(tracks = mutable.toList())
+                    playerController.updateTrackMetadataInQueue(enriched)
+                }
+            }
+        }
+    }
+
+    private fun updateSettings(mutator: PlayerSettings.() -> PlayerSettings) {
+        val updated = settingsState.mutator()
+        settingsState = updated
+        (application as OneByOneApplication).settingsRepository.save(updated)
+    }
+
+    companion object {
+        private const val EXTRA_INCOMING_CONSUMED = "com.onebyone.player.extra.INCOMING_CONSUMED"
+    }
+
+    private fun checkAudioStoragePermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestStorageAndNotificationPermissions() {
+        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+}
