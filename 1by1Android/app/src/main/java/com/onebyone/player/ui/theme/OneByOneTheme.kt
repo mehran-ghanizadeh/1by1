@@ -117,6 +117,7 @@ val LocalUiScale = staticCompositionLocalOf { 1.0f }
 fun OneByOneTheme(
     themeName: String,
     fontFamily: FontFamily,
+    persianFontFamily: FontFamily = fontFamily,
     uiScale: Float,
     content: @Composable () -> Unit,
 ) {
@@ -158,12 +159,22 @@ fun OneByOneTheme(
     )
 
     // Sizes follow the rem sizes used by 1by1Rust (0.75 rem = 12, 0.78125 rem = 12.5, 0.8125 rem = 13).
+    // Every style carries the selected font, so any Material component that reads the typography
+    // (or a Surface/Scaffold providing bodyLarge as LocalTextStyle) uses the chosen font too.
     val typography = Typography(
+        displayLarge = style(57f),
+        displayMedium = style(45f),
+        displaySmall = style(36f),
+        headlineLarge = style(32f),
+        headlineMedium = style(28f),
+        headlineSmall = style(24f),
+        titleLarge = style(18f, FontWeight.SemiBold),
         titleMedium = style(15f, FontWeight.SemiBold),
         titleSmall = style(13f, FontWeight.SemiBold),
         bodyLarge = style(13f),
         bodyMedium = style(12.5f),
         bodySmall = style(12f),
+        labelLarge = style(13f, FontWeight.Medium),
         labelMedium = style(12f, FontWeight.Medium),
         labelSmall = style(11f),
     )
@@ -178,6 +189,8 @@ fun OneByOneTheme(
             typography = typography,
         ) {
             CompositionLocalProvider(
+                LocalEnglishFontFamily provides fontFamily,
+                LocalPersianFontFamily provides persianFontFamily,
                 LocalTextStyle provides LocalTextStyle.current.copy(fontFamily = fontFamily),
                 content = content,
             )

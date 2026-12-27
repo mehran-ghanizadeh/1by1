@@ -36,6 +36,7 @@ import com.onebyone.player.data.IncomingAudioItem
 import com.onebyone.player.data.FolderScanResult
 import com.onebyone.player.data.StorageRootHelper
 import com.onebyone.player.model.BreadcrumbSegment
+import com.onebyone.player.model.ListItemHeight
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.TrackDetails
 import com.onebyone.player.model.TrackItem
@@ -186,17 +187,17 @@ class MainActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
 
-            val fontFamily = remember(settingsState.englishFont, settingsState.persianFont) {
-                OneByOneFonts.buildCombinedFontFamily(
-                    context = this,
-                    englishFont = settingsState.englishFont,
-                    persianFont = settingsState.persianFont,
-                )
+            val fontFamily = remember(settingsState.englishFont) {
+                OneByOneFonts.fontFamilyFor(this, settingsState.englishFont)
+            }
+            val persianFontFamily = remember(settingsState.persianFont) {
+                OneByOneFonts.fontFamilyFor(this, settingsState.persianFont)
             }
 
             OneByOneTheme(
                 themeName = settingsState.themeName,
                 fontFamily = fontFamily,
+                persianFontFamily = persianFontFamily,
                 uiScale = settingsState.uiScale,
             ) {
                 MainScreen(
@@ -271,6 +272,7 @@ class MainActivity : ComponentActivity() {
                     onSelectEnglishFont = { font -> updateSettings { copy(englishFont = font) } },
                     onSelectPersianFont = { font -> updateSettings { copy(persianFont = font) } },
                     onUiScaleChange = { scale -> updateSettings { copy(uiScale = scale.coerceIn(0.8f, 1.4f)) } },
+                    onListItemHeightChange = { pct -> updateSettings { copy(listItemHeightPct = ListItemHeight.sanitize(pct)) } },
                     onOpenStorageRoot = {
                         updateSettings { copy(lastSafTreeUri = "") }
                         loadFileSystemFolder(StorageRootHelper.ROOT_ID)
@@ -294,6 +296,12 @@ class MainActivity : ComponentActivity() {
                     onToggleHeadsetAutoPlay = { enabled ->
                         updateSettings { copy(headsetAutoPlay = enabled) }
                     },
+                    onCloseActivity = {
+                        // Quick double-Back: close the UI only; PlaybackService keeps playing in the background.
+                        if (::playerController.isInitialized) playerController.persistPlaybackPosition()
+                        finish()
+                    },
+                    onExitApp = { exitAppCompletely() },
                     onExpandedCassetteChanged = { expanded ->
                         cassetteExpandedState = expanded
                     },
@@ -356,6 +364,21 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    /** Settings -> Integration -> Exit: save state, stop playback and the media service, close the whole app. */
+    private fun exitAppCompletely() {
+        if (::playerController.isInitialized) {
+            playerController.persistPlaybackSession()
+            playerController.stop()
+        }
+        // Ask the playback service to stop the player, drop the media notification and stop itself.
+        runCatching {
+            startService(Intent(this, com.onebyone.player.audio.PlaybackService::class.java).setAction(com.onebyone.player.audio.PlaybackService.ACTION_EXIT))
+        }
+        runCatching { stopService(Intent(this, com.onebyone.player.audio.PlaybackService::class.java)) }
+        runCatching { finishAffinity() }
+        runCatching { finishAndRemoveTask() }
     }
 
     override fun onStop() {

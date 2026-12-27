@@ -5,6 +5,22 @@ use gpui::Image;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Largest share of the Track Details panel width the cover art may occupy.
+pub(crate) const DETAILS_COVER_MAX_FRACTION: f32 = 0.25;
+
+/// Absolute maximum side length in px of the square cover art in Track Details.
+pub(crate) const DETAILS_COVER_MAX_PX: f32 = 512.0;
+
+/// Side length in px of the square cover art in Track Details: 25% of the
+/// panel width, so it follows live window resizes, never exceeds 25% of the
+/// width, and is capped at 512 px on very wide windows.
+pub(crate) fn details_cover_side(panel_width: f32) -> f32 {
+    if !panel_width.is_finite() || panel_width <= 0.0 {
+        return 0.0;
+    }
+    (panel_width * DETAILS_COVER_MAX_FRACTION).min(DETAILS_COVER_MAX_PX)
+}
+
 /// Loaded tags for one file, with the cover decoded into a GPUI image.
 pub(crate) struct LoadedTags {
     pub path: PathBuf,
@@ -175,5 +191,29 @@ mod tests {
         assert!(cover_image(&[0x89, b'P', b'N', b'G', 0, 0]).is_some());
         assert!(cover_image(&[0xFF, 0xD8, 0xFF, 0xE0]).is_some());
         assert!(cover_image(b"not an image").is_none());
+    }
+    #[test]
+    fn details_cover_side_is_a_quarter_of_the_panel_and_follows_resizes() {
+        // Up to 2048 px wide the cover is exactly 25% of the panel (at most 512 px).
+        for w in [160.0_f32, 240.0, 320.0, 480.0, 800.0, 1280.0, 1920.0, 2048.0] {
+            let side = details_cover_side(w);
+            assert!((side - w * 0.25).abs() < 1e-3, "width {w}: side {side}");
+            assert!(side <= w * 0.25 + 1e-3, "width {w}: side {side} exceeds 25%");
+            assert!(side <= 512.0, "width {w}: side {side} exceeds 512 px");
+        }
+        assert!((details_cover_side(2048.0) - 512.0).abs() < 1e-3);
+        // Wider than 2048 px: capped cleanly at 512 px.
+        for w in [2049.0_f32, 2560.0, 3000.0, 3840.0, 7680.0] {
+            let side = details_cover_side(w);
+            assert_eq!(side, 512.0, "width {w}: side {side} should be capped at 512 px");
+            assert!(side <= w * 0.25, "width {w}: side {side} exceeds 25%");
+        }
+        // Wider window -> proportionally wider cover (live resize).
+        assert!(details_cover_side(1200.0) > details_cover_side(600.0));
+        assert!((details_cover_side(1200.0) - 2.0 * details_cover_side(600.0)).abs() < 1e-3);
+        // Degenerate widths never produce a negative or NaN size.
+        assert_eq!(details_cover_side(0.0), 0.0);
+        assert_eq!(details_cover_side(-50.0), 0.0);
+        assert_eq!(details_cover_side(f32::NAN), 0.0);
     }
 }

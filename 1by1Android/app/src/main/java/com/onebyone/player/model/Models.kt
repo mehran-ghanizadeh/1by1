@@ -135,6 +135,8 @@ data class PlayerSettings(
     val cassetteExpanded: Boolean = false,
     /** Orientation lock of the expanded cassette view (only meaningful while expanded). */
     val cassetteOrientationLocked: Boolean = false,
+    /** Settings -> Display -> Item height: track/folder row height as a percentage (50..200, default 100). */
+    val listItemHeightPct: Int = ListItemHeight.DEFAULT,
 )
 
 data class PlaybackUiState(
@@ -383,5 +385,23 @@ object Formatters {
     }
 }
 
+/** Settings -> Display -> Item height (percentage of the default list row height). */
+object ListItemHeight {
+    const val MIN = 50
+    const val MAX = 200
+    const val DEFAULT = 100
+    const val STEP = 5
+    const val BASE_ROW_HEIGHT_DP = 29f
 
+    /** Clamps to 50..200 and snaps to the nearest 5 % step. */
+    fun sanitize(pct: Int): Int {
+        val clamped = pct.coerceIn(MIN, MAX)
+        val snapped = MIN + Math.round((clamped - MIN).toFloat() / STEP) * STEP
+        return snapped.coerceIn(MIN, MAX)
+    }
 
+    fun sanitize(pct: Float): Int = if (pct.isNaN()) DEFAULT else sanitize(Math.round(pct))
+
+    /** Row height in dp for [pct] percent of the default 29 dp row. */
+    fun rowHeightDp(pct: Int): Float = BASE_ROW_HEIGHT_DP * (sanitize(pct) / 100f)
+}

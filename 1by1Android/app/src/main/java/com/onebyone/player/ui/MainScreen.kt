@@ -37,7 +37,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.Text
+import com.onebyone.player.model.ListItemHeight
+import com.onebyone.player.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -176,6 +177,7 @@ fun MainScreen(
     onSelectEnglishFont: (String) -> Unit,
     onSelectPersianFont: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
+    onListItemHeightChange: (Int) -> Unit = {},
     onOpenStorageRoot: () -> Unit,
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
@@ -185,6 +187,10 @@ fun MainScreen(
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
     onToggleHeadsetAutoPlay: (Boolean) -> Unit = {},
+    /** Settings -> Integration -> Exit: fully shut down the app (including background playback). */
+    onExitApp: () -> Unit = {},
+    /** Quick double-Back: close this activity but keep background playback running. */
+    onCloseActivity: () -> Unit = {},
     onExpandedCassetteChanged: (Boolean) -> Unit = {},
     /** View mode restored from the previous launch (expanded cassette vs normal list). */
     initialCassetteExpanded: Boolean = false,
@@ -242,15 +248,45 @@ fun MainScreen(
     }
 
     val overlayOpen = activeTrackDetails != null || showEqSheet || showSettingsSheet || contextTrack != null || renameTargetTrack != null || deleteTargetTrack != null
-    BackHandler(enabled = overlayOpen || cassetteExpanded) {
-        when {
-            activeTrackDetails != null -> onDismissTrackDetails()
-            deleteTargetTrack != null -> deleteTargetTrack = null
-            renameTargetTrack != null -> renameTargetTrack = null
-            contextTrack != null -> contextTrack = null
-            showEqSheet -> showEqSheet = false
-            showSettingsSheet -> showSettingsSheet = false
-            cassetteExpanded -> cassetteExpanded = false
+    // Always intercept Back: single Back never closes the activity (it is ignored at the storage root);
+    // a quick double-Back (within 450 ms) closes the activity from anywhere, keeping playback alive.
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
+    BackHandler(enabled = true) {
+        val now = android.os.SystemClock.uptimeMillis()
+        val action = BackPressPolicy.decide(
+            previousBackMs = lastBackPressMs,
+            nowMs = now,
+            overlayOpen = overlayOpen,
+            cassetteExpanded = cassetteExpanded,
+            canNavigateUp = canNavigateUp,
+        )
+        when (action) {
+            BackPressPolicy.Action.ExitActivity -> {
+                lastBackPressMs = 0L
+                onCloseActivity()
+            }
+            BackPressPolicy.Action.CloseOverlay -> {
+                lastBackPressMs = now
+                when {
+                    activeTrackDetails != null -> onDismissTrackDetails()
+                    deleteTargetTrack != null -> deleteTargetTrack = null
+                    renameTargetTrack != null -> renameTargetTrack = null
+                    contextTrack != null -> contextTrack = null
+                    showEqSheet -> showEqSheet = false
+                    showSettingsSheet -> showSettingsSheet = false
+                }
+            }
+            BackPressPolicy.Action.CollapseCassette -> {
+                lastBackPressMs = now
+                cassetteExpanded = false
+            }
+            BackPressPolicy.Action.NavigateUp -> {
+                lastBackPressMs = now
+                onNavigateUp()
+            }
+            BackPressPolicy.Action.Ignore -> {
+                lastBackPressMs = now
+            }
         }
     }
 
@@ -462,6 +498,7 @@ fun MainScreen(
                         }
                     } else {
                         val endPad = if (showFastScroller) 14.dp else 6.dp
+                        val rowHeight = ListItemHeight.rowHeightDp(settings.listItemHeightPct).dp
                         LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                             if (canNavigateUp) {
                                 item(key = "parent-up") {
@@ -476,6 +513,7 @@ fun MainScreen(
                                         endPadding = endPad,
                                         onClick = onNavigateUp,
                                         onLongClick = null,
+                                        rowHeight = rowHeight,
                                     )
                                 }
                             }
@@ -491,6 +529,7 @@ fun MainScreen(
                                     endPadding = endPad,
                                     onClick = { onFolderClick(folder) },
                                     onLongClick = null,
+                                    rowHeight = rowHeight,
                                 )
                             }
                             itemsIndexed(tracks, key = { _, t -> "track:" + t.id }) { index, track ->
@@ -506,6 +545,7 @@ fun MainScreen(
                                     endPadding = endPad,
                                     onClick = { onTrackClick(index) },
                                     onLongClick = { contextTrack = track },
+                                    rowHeight = rowHeight,
                                 )
                             }
                         }
@@ -889,6 +929,7 @@ fun MainScreen(
                 onSelectEnglishFont = onSelectEnglishFont,
                 onSelectPersianFont = onSelectPersianFont,
                 onUiScaleChange = onUiScaleChange,
+                onListItemHeightChange = onListItemHeightChange,
                 onOpenStorageRoot = onOpenStorageRoot,
                 onRequestStoragePermission = onRequestStoragePermission,
                 onPickSoundFont = onPickSoundFont,
@@ -898,6 +939,7 @@ fun MainScreen(
                 onToggleLockscreenCassette = onToggleLockscreenCassette,
                 onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
                 onToggleHeadsetAutoPlay = onToggleHeadsetAutoPlay,
+                onExitApp = onExitApp,
                 onDismiss = { showSettingsSheet = false },
             )
         }
@@ -980,6 +1022,7 @@ fun MainScreen(
                         singleLine = true,
                         textStyle = LocalTextStyle.current.copy(color = palette.fg, fontSize = 13.sp),
                         cursorBrush = SolidColor(palette.accent),
+                        visualTransformation = com.onebyone.player.ui.theme.rememberScriptFontVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -1033,13 +1076,14 @@ private fun BrowserRow(
     endPadding: androidx.compose.ui.unit.Dp,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
+    rowHeight: androidx.compose.ui.unit.Dp = 29.dp,
 ) {
     val palette = LocalOneByOnePalette.current
     val source = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(29.dp)
+            .height(rowHeight)
             .clip(RoundedCornerShape(3.dp))
             .background(if (selected) palette.accent.copy(alpha = 0.4f) else Color.Transparent)
             .combinedClickable(

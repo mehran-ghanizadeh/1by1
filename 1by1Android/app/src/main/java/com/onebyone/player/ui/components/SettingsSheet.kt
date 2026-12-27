@@ -17,11 +17,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.material3.DropdownMenu
+import com.onebyone.player.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -38,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onebyone.player.model.NotificationArtworkMode
+import com.onebyone.player.model.ListItemHeight
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.ui.theme.LocalOneByOnePalette
 import com.onebyone.player.ui.theme.OneByOneFonts
@@ -49,7 +53,7 @@ import kotlin.math.roundToInt
  * Options page laid out like 1by1Rust render_settings():
  * full-page bg, back arrow + "Options" title, left category sidebar with right border,
  * content pane with section labels, segmented System/Dark/Light row, two-column theme
- * swatch cards, zoom slider with percentage and Reset.
+ * colour dropdowns, zoom and item-height steppers with percentage and Reset.
  */
 @Composable
 fun SettingsSheet(
@@ -59,6 +63,7 @@ fun SettingsSheet(
     onSelectEnglishFont: (String) -> Unit,
     onSelectPersianFont: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
+    onListItemHeightChange: (Int) -> Unit = {},
     onOpenStorageRoot: () -> Unit,
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
@@ -68,6 +73,7 @@ fun SettingsSheet(
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
     onToggleHeadsetAutoPlay: (Boolean) -> Unit = {},
+    onExitApp: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOneByOnePalette.current
@@ -77,6 +83,7 @@ fun SettingsSheet(
         Triple("Display", "Display", WinIcons.Sun),
         Triple("Font", "Font", WinIcons.Font),
         Triple("Folder & MIDI", "Audio", WinIcons.Audio),
+        Triple("Integration", "Integration", WinIcons.Integration),
     )
 
     Column(
@@ -169,13 +176,14 @@ fun SettingsSheet(
                         systemDark = systemDark,
                         onSelectTheme = onSelectTheme,
                         onUiScaleChange = onUiScaleChange,
+                        onListItemHeightChange = onListItemHeightChange,
                         onSelectCassetteShell = onSelectCassetteShell,
                         onSelectNotificationArtwork = onSelectNotificationArtwork,
                         onToggleLockscreenCassette = onToggleLockscreenCassette,
                         onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
                     )
                     1 -> FontSection(settings, onSelectEnglishFont, onSelectPersianFont)
-                    else -> FolderMidiSection(
+                    2 -> FolderMidiSection(
                         settings = settings,
                         hasStoragePermission = hasStoragePermission,
                         onToggleHeadsetAutoPlay = onToggleHeadsetAutoPlay,
@@ -184,6 +192,7 @@ fun SettingsSheet(
                         onPickSoundFont = { onDismiss(); onPickSoundFont() },
                         onResetSoundFont = onResetSoundFont,
                     )
+                    else -> IntegrationSection(onExitApp = onExitApp)
                 }
             }
         }
@@ -202,6 +211,7 @@ private fun DisplaySection(
     systemDark: Boolean,
     onSelectTheme: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
+    onListItemHeightChange: (Int) -> Unit = {},
     onSelectCassetteShell: (String) -> Unit = {},
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
@@ -239,60 +249,28 @@ private fun DisplaySection(
     }
 
     Spacer(Modifier.height(4.dp))
-    SectionLabel("Colour themes")
+    // Colour themes: label on the left, compact dropdown trigger on the right.
     val named = OneByOneThemes.CATALOG.drop(3)
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-        named.chunked(2).forEach { pair ->
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                pair.forEach { entry ->
-                    val selected = current == entry.name
-                    val p = OneByOneThemes.resolve(entry.name, systemDark)
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .border(1.dp, if (selected) palette.accent else palette.subtle, RoundedCornerShape(4.dp))
-                            .then(if (selected) Modifier.background(palette.accent.copy(alpha = 0.18f)) else Modifier)
-                            .flatClickable { onSelectTheme(entry.name) }
-                            .padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        // swatch: preview bg with accent dot and two text lines
-                        Row(
-                            modifier = Modifier
-                                .size(width = 36.dp, height = 22.dp)
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(p.bg)
-                                .border(1.dp, p.subtle, RoundedCornerShape(3.dp))
-                                .padding(horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            Box(Modifier.size(8.dp).clip(CircleShape).background(p.accent))
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Box(Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(1.dp)).background(p.fg))
-                                Box(Modifier.fillMaxWidth(0.6f).height(2.dp).clip(RoundedCornerShape(1.dp)).background(p.fg.copy(alpha = 0.55f)))
-                            }
-                        }
-                        Text(
-                            text = entry.name,
-                            color = palette.fg,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                if (pair.size == 1) Spacer(Modifier.weight(1f))
-            }
+    val namedSelected = named.firstOrNull { it.name == current }
+    ColourDropdownRow(
+        label = "Colour themes",
+        selectedName = namedSelected?.name ?: current,
+        selectedSwatch = { ThemeSwatchDot(OneByOneThemes.resolve(current, systemDark)) },
+    ) { close ->
+        named.forEach { entry ->
+            ColourDropdownItem(
+                name = entry.name,
+                selected = current == entry.name,
+                swatch = { ThemeSwatchDot(OneByOneThemes.resolve(entry.name, systemDark)) },
+                onClick = {
+                    close()
+                    onSelectTheme(entry.name)
+                },
+            )
         }
     }
 
-    Spacer(Modifier.height(8.dp))
-    SectionLabel("Cassette shell")
+    Spacer(Modifier.height(4.dp))
     CassetteShellSelector(settings.cassetteShell, onSelectCassetteShell)
 
     Spacer(Modifier.height(8.dp))
@@ -314,38 +292,35 @@ private fun DisplaySection(
     )
 
     Spacer(Modifier.height(8.dp))
-    SectionLabel("Display zoom")
     val scale = settings.uiScale.coerceIn(0.8f, 1.4f)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        OneByOneSlider(
-            value = scale,
-            onValueChange = onUiScaleChange,
-            valueRange = 0.8f..1.4f,
-            activeColor = palette.accent,
-            inactiveColor = palette.subtle,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = (scale * 100f).roundToInt().toString() + "%",
-            color = palette.fg.copy(alpha = 0.85f),
-            fontSize = 12.5.sp,
-            textAlign = TextAlign.End,
-            modifier = Modifier.width(44.dp),
-        )
-        Text(
-            text = "Reset",
-            color = palette.accent,
-            fontSize = 12.sp,
-            modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .flatClickable { onUiScaleChange(1.0f) }
-                .padding(horizontal = 8.dp, vertical = 2.dp),
-        )
-    }
+    val scalePct = (scale * 100f).roundToInt()
+    PercentStepperRow(
+        label = "Display zoom",
+        percent = scalePct,
+        canDecrease = scalePct > 80,
+        canIncrease = scalePct < 140,
+        onDecrease = {
+            // 5 % steps, same as the former slider.
+            val next = (((scale * 20f).roundToInt() - 1) / 20f).coerceIn(0.8f, 1.4f)
+            if (next != scale) onUiScaleChange(next)
+        },
+        onIncrease = {
+            val next = (((scale * 20f).roundToInt() + 1) / 20f).coerceIn(0.8f, 1.4f)
+            if (next != scale) onUiScaleChange(next)
+        },
+        onReset = { onUiScaleChange(1.0f) },
+    )
+
+    val itemPct = ListItemHeight.sanitize(settings.listItemHeightPct)
+    PercentStepperRow(
+        label = "Item height",
+        percent = itemPct,
+        canDecrease = itemPct > ListItemHeight.MIN,
+        canIncrease = itemPct < ListItemHeight.MAX,
+        onDecrease = { onListItemHeightChange((itemPct - ListItemHeight.STEP).coerceAtLeast(ListItemHeight.MIN)) },
+        onIncrease = { onListItemHeightChange((itemPct + ListItemHeight.STEP).coerceAtMost(ListItemHeight.MAX)) },
+        onReset = { onListItemHeightChange(ListItemHeight.DEFAULT) },
+    )
 }
 
 @Composable
@@ -608,68 +583,269 @@ private fun shellSwatchColor(c: CassetteShellColor): Color {
     return Color(s[0] / 255f, s[1] / 255f, s[2] / 255f, 1f)
 }
 
-/** Settings -> Display: "Cassette shell" selector (Random + 8 fixed plastic colours with swatches), like Windows. */
+
+/** Small colour dot previewing a colour theme (theme background with its accent dot). */
 @Composable
-private fun CassetteShellSelector(currentName: String, onSelect: (String) -> Unit) {
+private fun ThemeSwatchDot(p: com.onebyone.player.ui.theme.OneByOnePalette) {
+    Box(
+        modifier = Modifier
+            .size(14.dp)
+            .clip(CircleShape)
+            .background(p.bg)
+            .border(1.5.dp, p.accent, CircleShape),
+    )
+}
+
+/** Small colour dot for a cassette shell colour (Random = four colour quarters). */
+@Composable
+private fun ShellSwatchDot(opt: CassetteShellColor) {
     val palette = LocalOneByOnePalette.current
-    val current = CassetteShellColor.fromSetting(currentName)
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-        CassetteShellColor.OPTIONS.chunked(3).forEach { chunk ->
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                chunk.forEach { opt ->
-                    val selected = opt == current
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(30.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .border(1.dp, if (selected) palette.accent else palette.subtle, RoundedCornerShape(4.dp))
-                            .then(if (selected) Modifier.background(palette.accent.copy(alpha = 0.18f)) else Modifier)
-                            .flatClickable { onSelect(opt.settingName) }
-                            .padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (opt == CassetteShellColor.Random) {
-                            // Random: four colour quarters hinting at the palette.
-                            Column(
-                                Modifier
-                                    .size(14.dp)
-                                    .clip(CircleShape)
-                                    .border(1.dp, palette.subtle, CircleShape),
-                            ) {
-                                Row(Modifier.weight(1f).fillMaxWidth()) {
-                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Ivory)))
-                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Burgundy)))
-                                }
-                                Row(Modifier.weight(1f).fillMaxWidth()) {
-                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Forest)))
-                                    Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Cobalt)))
-                                }
-                            }
-                        } else {
-                            Box(
-                                Modifier
-                                    .size(14.dp)
-                                    .clip(CircleShape)
-                                    .background(shellSwatchColor(opt))
-                                    .border(1.dp, palette.subtle, CircleShape),
-                            )
-                        }
-                        Text(
-                            text = opt.settingName,
-                            color = palette.fg,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                repeat(3 - chunk.size) { Spacer(Modifier.weight(1f)) }
+    if (opt == CassetteShellColor.Random) {
+        Column(
+            Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .border(1.dp, palette.subtle, CircleShape),
+        ) {
+            Row(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Ivory)))
+                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Burgundy)))
+            }
+            Row(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Forest)))
+                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Cobalt)))
+            }
+        }
+    } else {
+        Box(
+            Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .background(shellSwatchColor(opt))
+                .border(1.dp, palette.subtle, CircleShape),
+        )
+    }
+}
+
+/**
+ * Settings -> Display: compact dropdown row. Label on the left, trigger on the right showing the
+ * selected option's colour swatch + name + chevron. Tapping opens a DropdownMenu with [menuContent].
+ */
+@Composable
+private fun ColourDropdownRow(
+    label: String,
+    selectedName: String,
+    selectedSwatch: @Composable () -> Unit,
+    menuContent: @Composable ColumnScope.(close: () -> Unit) -> Unit,
+) {
+    val palette = LocalOneByOnePalette.current
+    var expanded by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = label,
+            color = palette.fg.copy(alpha = 0.7f),
+            fontSize = 12.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Box {
+            Row(
+                modifier = Modifier
+                    .widthIn(min = 124.dp, max = 176.dp)
+                    .height(30.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .border(1.dp, if (expanded) palette.accent else palette.subtle, RoundedCornerShape(4.dp))
+                    .flatClickable { expanded = !expanded }
+                    .padding(start = 8.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                selectedSwatch()
+                Text(
+                    text = selectedName,
+                    color = palette.fg,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                WinIcon(WinIcons.ChevronDown, palette.fg, 12.dp)
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                modifier = Modifier
+                    .background(palette.bg)
+                    .widthIn(min = 176.dp),
+            ) {
+                menuContent { expanded = false }
             }
         }
     }
 }
 
+/** One option inside a colour dropdown: swatch + name, active option highlighted with a check. */
+@Composable
+private fun ColourDropdownItem(
+    name: String,
+    selected: Boolean,
+    swatch: @Composable () -> Unit,
+    onClick: () -> Unit,
+) {
+    val palette = LocalOneByOnePalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(30.dp)
+            .padding(horizontal = 4.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .then(if (selected) Modifier.background(palette.accent.copy(alpha = 0.18f)) else Modifier)
+            .flatClickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        swatch()
+        Text(
+            text = name,
+            color = if (selected) palette.accent else palette.fg,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Box(Modifier.width(14.dp), contentAlignment = Alignment.Center) {
+            if (selected) Text("\u2713", color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
 
+/** Settings -> Display: "Cassette shell" compact dropdown (Random + 8 fixed plastic colours with swatches). */
+@Composable
+private fun CassetteShellSelector(currentName: String, onSelect: (String) -> Unit) {
+    val current = CassetteShellColor.fromSetting(currentName)
+    ColourDropdownRow(
+        label = "Cassette shell",
+        selectedName = current.settingName,
+        selectedSwatch = { ShellSwatchDot(current) },
+    ) { close ->
+        CassetteShellColor.OPTIONS.forEach { opt ->
+            ColourDropdownItem(
+                name = opt.settingName,
+                selected = opt == current,
+                swatch = { ShellSwatchDot(opt) },
+                onClick = {
+                    close()
+                    onSelect(opt.settingName)
+                },
+            )
+        }
+    }
+}
+
+/**
+ * Settings -> Display: percentage stepper row, label on the left and [ - ] 100% [ + ] Reset on the
+ * right (no slider). Tapping the percentage resets to 100 %.
+ */
+@Composable
+private fun PercentStepperRow(
+    label: String,
+    percent: Int,
+    canDecrease: Boolean,
+    canIncrease: Boolean,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit,
+    onReset: () -> Unit,
+) {
+    val palette = LocalOneByOnePalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = label,
+            color = palette.fg.copy(alpha = 0.7f),
+            fontSize = 12.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        StepperButton("\u2212", enabled = canDecrease, onClick = onDecrease)
+        Text(
+            text = "$percent%",
+            color = palette.fg.copy(alpha = 0.85f),
+            fontSize = 12.5.sp,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier
+                .width(48.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .flatClickable(onClick = onReset)
+                .padding(vertical = 4.dp),
+        )
+        StepperButton("+", enabled = canIncrease, onClick = onIncrease)
+        Text(
+            text = "Reset",
+            color = palette.accent,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .flatClickable(onClick = onReset)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun StepperButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    val palette = LocalOneByOnePalette.current
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .border(1.dp, palette.subtle, RoundedCornerShape(4.dp))
+            .flatClickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) palette.fg else palette.fg.copy(alpha = 0.35f),
+            fontSize = 15.sp,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** Settings -> Integration (Android only): Exit fully closes the app, including background playback. */
+@Composable
+private fun IntegrationSection(onExitApp: () -> Unit) {
+    val palette = LocalOneByOnePalette.current
+    SectionLabel("Application")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(4.dp))
+            .border(1.dp, palette.subtle, RoundedCornerShape(4.dp))
+            .flatClickable(onClick = onExitApp)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        WinIcon(WinIcons.Close, palette.fg, 15.dp, contentDescription = "Exit")
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Exit", color = palette.fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Close 1by1 completely and stop background playback",
+                color = palette.fg.copy(alpha = 0.6f),
+                fontSize = 11.sp,
+            )
+        }
+    }
+}

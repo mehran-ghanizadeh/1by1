@@ -33,7 +33,6 @@ const SLIDER_THUMB_REM: f32 = 0.75;
 enum Slider {
     Seek,
     Volume,
-    Zoom,
     EqBand(usize),
     Speed,
     Pitch,
@@ -60,7 +59,6 @@ pub struct PlayerView {
     settings_category: SettingsCategory,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
-    zoom_bounds: Rc<Cell<Bounds<Pixels>>>,
     eq_band_bounds: Vec<Rc<Cell<Bounds<Pixels>>>>,
     speed_bounds: Rc<Cell<Bounds<Pixels>>>,
     pitch_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -260,7 +258,6 @@ impl PlayerView {
             settings_category: SettingsCategory::Display,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
-            zoom_bounds: Rc::new(Cell::new(Bounds::default())),
             eq_band_bounds: (0..eq::BAND_COUNT).map(|_| Rc::new(Cell::new(Bounds::default()))).collect(),
             speed_bounds: Rc::new(Cell::new(Bounds::default())),
             pitch_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -370,15 +367,6 @@ impl PlayerView {
             Slider::Volume => {
                 let f = Self::fraction_at(self.volume_bounds.get(), x);
                 self.state.set_volume(f);
-            }
-            Slider::Zoom => {
-                let f = Self::fraction_at(self.zoom_bounds.get(), x);
-                let z = fonts::ZOOM_MIN + f * (fonts::ZOOM_MAX - fonts::ZOOM_MIN);
-                // snap to 5 % steps, like a tidy slider
-                self.state.ui_zoom = fonts::clamp_zoom((z * 20.).round() / 20.);
-                if commit {
-                    self.state.persist();
-                }
             }
             Slider::EqBand(b) => {
                 let f = Self::fraction_y_at(self.eq_band_bounds[b].get(), pos.y);
@@ -553,68 +541,146 @@ impl PlayerView {
 
 
 
+    /// Settings -> Display: "Display zoom" stepper, [ - ] 100% [ + ] (no slider).
     fn render_zoom_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let zoom = fonts::clamp_zoom(self.state.ui_zoom);
-        let fraction = (zoom - fonts::ZOOM_MIN) / (fonts::ZOOM_MAX - fonts::ZOOM_MIN);
-        let bounds = self.zoom_bounds.clone();
+        let pct = (zoom * 100.).round() as i32;
+        let step_button = |id: &'static str, label: &'static str, delta: f32| {
+            div()
+                .id(id)
+                .w(rems(1.25))
+                .h(rems(1.25))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(rems(0.25))
+                .text_size(rems(0.875))
+                .hover(|s| s.bg(t.hover))
+                .cursor_pointer()
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        // 5 % steps, same as the former slider; saved immediately.
+                        let z = fonts::clamp_zoom(this.state.ui_zoom);
+                        let next = fonts::clamp_zoom(((z * 20.).round() + delta) / 20.);
+                        if next != this.state.ui_zoom {
+                            this.state.ui_zoom = next;
+                            this.state.persist();
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        };
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(rems(0.5))
-            .child(
-                div()
-                    .id("zoom-slider")
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h(rems(1.))
-                    .flex()
-                    .items_center()
-                    .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
-                    .child(Self::slider_lane(
-                        t,
-                        fraction,
-                        div()
-                            .w_full()
-                            .h(rems(0.25))
-                            .rounded_full()
-                            .bg(t.subtle)
-                            .child(div().h_full().rounded_full().bg(t.accent).w(relative(fraction))),
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            this.dragging = Some(Slider::Zoom);
-                            this.apply_drag(Slider::Zoom, ev.position, false);
-                            cx.notify();
-                        }),
-                    ),
-            )
+            .gap(rems(0.375))
+            .child(step_button("zoom-minus", "\u{2212}", -1.0))
             .child(
                 div()
                     .w(rems(3.25))
-                    .text_right()
+                    .flex_shrink_0()
+                    .text_center()
                     .text_size(rems(0.78125))
                     .opacity(0.85)
-                    .child(format!("{}%", (zoom * 100.).round() as i32)),
+                    .child(format!("{pct}%")),
             )
+            .child(step_button("zoom-plus", "+", 1.0))
             .child(
                 div()
                     .id("zoom-reset")
+                    .ml(rems(0.25))
                     .px(rems(0.5))
                     .py(rems(0.125))
                     .rounded(rems(0.25))
                     .text_size(rems(0.75))
                     .text_color(t.accent)
                     .hover(|s| s.bg(t.hover))
+                    .cursor_pointer()
                     .child("Reset")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.state.ui_zoom = 1.0;
-                            this.state.persist();
+                            if this.state.ui_zoom != 1.0 {
+                                this.state.ui_zoom = 1.0;
+                                this.state.persist();
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+
+    /// Settings -> Display: "Item height" stepper, [ - ] 100% [ + ] (list row height, 50 %..=200 % in 5 % steps).
+    fn render_item_height_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::state::settings::{
+            LIST_ITEM_HEIGHT_PCT_DEFAULT, LIST_ITEM_HEIGHT_PCT_MAX, LIST_ITEM_HEIGHT_PCT_MIN, clamp_list_item_height_pct,
+        };
+        let t = self.theme;
+        let pct = clamp_list_item_height_pct(self.state.list_item_height_pct);
+        let step_button = |id: &'static str, label: &'static str, target: u16| {
+            div()
+                .id(id)
+                .w(rems(1.25))
+                .h(rems(1.25))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(rems(0.25))
+                .text_size(rems(0.875))
+                .hover(|s| s.bg(t.hover))
+                .cursor_pointer()
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        // set_list_item_height_pct persists immediately.
+                        this.state.set_list_item_height_pct(target);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(rems(0.375))
+            .child(step_button("item-height-minus", "\u{2212}", pct.saturating_sub(5).max(LIST_ITEM_HEIGHT_PCT_MIN)))
+            .child(
+                div()
+                    .w(rems(3.25))
+                    .flex_shrink_0()
+                    .text_center()
+                    .text_size(rems(0.78125))
+                    .opacity(0.85)
+                    .child(format!("{pct}%")),
+            )
+            .child(step_button("item-height-plus", "+", (pct + 5).min(LIST_ITEM_HEIGHT_PCT_MAX)))
+            .child(
+                div()
+                    .id("item-height-reset")
+                    .ml(rems(0.25))
+                    .px(rems(0.5))
+                    .py(rems(0.125))
+                    .rounded(rems(0.25))
+                    .text_size(rems(0.75))
+                    .text_color(t.accent)
+                    .hover(|s| s.bg(t.hover))
+                    .cursor_pointer()
+                    .child("Reset")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.set_list_item_height_pct(LIST_ITEM_HEIGHT_PCT_DEFAULT);
+                            cx.stop_propagation();
                             cx.notify();
                         }),
                     ),
@@ -1970,6 +2036,8 @@ impl PlayerView {
                     .child(self.render_cassette_shell_selector(cx))
                     .child(label("Display zoom").mt(rems(0.5)))
                     .child(self.render_zoom_row(cx))
+                    .child(label("Item height").mt(rems(0.5)))
+                    .child(self.render_item_height_row(cx))
                     .child(label("Taskbar").mt(rems(0.5)))
                     .child(taskbar_row)
             }
@@ -2093,19 +2161,12 @@ impl PlayerView {
                     let rem: f32 = window.rem_size().into();
                     this.drag_scrollbar(ev.position.y, rem);
                     cx.notify();
-                } else if this.dragging == Some(Slider::Zoom) {
-                    this.apply_drag(Slider::Zoom, ev.position, false);
-                    cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
                     if this.scroll_drag.take().is_some() {
-                        cx.notify();
-                    } else if this.dragging == Some(Slider::Zoom) {
-                        this.dragging = None;
-                        this.apply_drag(Slider::Zoom, ev.position, true);
                         cx.notify();
                     }
                 }),
@@ -2292,7 +2353,7 @@ impl PlayerView {
                                 div()
                                     .id(("row", ix))
                                     .w_full()
-                                    .h(rems(1.5))
+                                    .h(rems(crate::state::settings::list_row_height_rem(this.state.list_item_height_pct)))
                                     .pl(rems(0.375))
                                     .pr(rems(scrollbar::BAR_WIDTH_REM + 0.25))
                                     .rounded(rems(0.25))
@@ -3318,12 +3379,19 @@ impl PlayerView {
 
     /// Full-content Track Details page (same in-place pattern as the Options page): back button +
     /// two-line title, fixed cover art at the top-left and a scrollable TAGS/FILE column.
-    fn render_details(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_details(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let d = self.details.as_ref().expect("details");
         let file_name = d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
-        let art_size = rems(9.);
+        // Square cover: 25% of the Track Details panel width (= window width, the page is
+        // size_full), recomputed every frame so it resizes live with the window and never
+        // exceeds 25% of the panel width.
+        let panel_w: f32 = window.viewport_size().width.into();
+        let art_side = tags_ui::details_cover_side(panel_w);
+        let art_size = px(art_side);
+        // Placeholder icon scales with the cover (40px at the old fixed 9rem size).
+        let placeholder_icon = (art_side * 40.0 / 144.0).clamp(8.0, 40.0);
         let art: gpui::AnyElement = match d.loaded.as_ref().and_then(|l| l.cover.clone()) {
             Some(cover) => img(cover)
                 .size(art_size)
@@ -3343,7 +3411,8 @@ impl PlayerView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon_element(icon_path::AUDIO, 40., t.fg.opacity(0.45)))
+                .overflow_hidden()
+                .child(icon_element(icon_path::AUDIO, placeholder_icon, t.fg.opacity(0.45)))
                 .into_any_element(),
         };
 
@@ -4669,7 +4738,7 @@ impl Render for PlayerView {
             ))
             .when(self.eq_open && !self.settings_open, |s| s.child(self.render_eq_panel(cx)))
             .when(self.settings_open, |s| s.child(self.render_settings(cx)))
-            .when(self.details.is_some(), |s| s.child(self.render_details(cx))),
+            .when(self.details.is_some(), |s| s.child(self.render_details(window, cx))),
             )
             .when_some(self.context_menu.as_ref(), |s, _| s.child(self.render_context_menu(window, cx)))
             .when(self.prompt.is_some(), |s| s.child(self.render_prompt(cx)))

@@ -470,6 +470,24 @@ class PlaybackService : MediaLibraryService() {
         return mediaLibrarySession
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_EXIT) {
+            // Settings -> Integration -> Exit: stop playback, dismiss the media notification, stop the service.
+            persistSession()
+            mediaLibrarySession?.player?.let { player ->
+                runCatching {
+                    player.pause()
+                    player.stop()
+                    player.clearMediaItems()
+                }
+            }
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         persistSession()
         val player = mediaLibrarySession?.player
@@ -524,6 +542,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     companion object {
+        /** Settings -> Integration -> Exit: fully stop playback and the service. */
+        const val ACTION_EXIT = "com.onebyone.player.action.EXIT"
         private const val SESSION_POSITION_SAVE_INTERVAL_MS = 5_000L
         private const val LOW_LATENCY_MIN_PCM_BUFFER_US = 80_000
         private const val LOW_LATENCY_MAX_PCM_BUFFER_US = 150_000

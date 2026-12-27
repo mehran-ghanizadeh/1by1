@@ -32,7 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
+import com.onebyone.player.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -152,17 +152,17 @@ class LockscreenCassetteActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
 
-            val fontFamily = remember(settings.englishFont, settings.persianFont) {
-                OneByOneFonts.buildCombinedFontFamily(
-                    context = this,
-                    englishFont = settings.englishFont,
-                    persianFont = settings.persianFont,
-                )
+            val fontFamily = remember(settings.englishFont) {
+                OneByOneFonts.fontFamilyFor(this, settings.englishFont)
+            }
+            val persianFontFamily = remember(settings.persianFont) {
+                OneByOneFonts.fontFamilyFor(this, settings.persianFont)
             }
 
             OneByOneTheme(
                 themeName = settings.themeName,
                 fontFamily = fontFamily,
+                persianFontFamily = persianFontFamily,
                 uiScale = settings.uiScale,
             ) {
                 val activePalette = if (settings.amoledCassetteBg) {

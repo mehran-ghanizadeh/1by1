@@ -20,7 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
+import com.onebyone.player.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -133,10 +133,9 @@ fun EqualizerSheet(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    // preset dropdown trigger
+                    // preset dropdown + Reset + Close, grouped flush against the far right edge
                     Row(
                         modifier = Modifier
-                            .weight(3f, fill = false)
                             .widthIn(min = 40.dp, max = 144.dp)
                             .height(26.dp)
                             .clip(RoundedCornerShape(4.dp))

@@ -109,6 +109,33 @@ pub struct Settings {
     /// Last playback position in milliseconds.
     #[serde(default)]
     pub last_position_ms: u64,
+    /// Height of the track/folder list rows, as a percentage of the default row height
+    /// (50..=200, 100 = default).
+    #[serde(default = "default_list_item_height_pct")]
+    pub list_item_height_pct: u16,
+}
+
+/// Default list row height percentage.
+pub const LIST_ITEM_HEIGHT_PCT_DEFAULT: u16 = 100;
+/// Smallest list row height percentage.
+pub const LIST_ITEM_HEIGHT_PCT_MIN: u16 = 50;
+/// Largest list row height percentage.
+pub const LIST_ITEM_HEIGHT_PCT_MAX: u16 = 200;
+/// Default (100 %) track/folder list row height, in rem.
+pub const LIST_ROW_HEIGHT_REM: f32 = 1.5;
+
+fn default_list_item_height_pct() -> u16 {
+    LIST_ITEM_HEIGHT_PCT_DEFAULT
+}
+
+/// Clamps a list row height percentage into 50..=200.
+pub fn clamp_list_item_height_pct(pct: u16) -> u16 {
+    pct.clamp(LIST_ITEM_HEIGHT_PCT_MIN, LIST_ITEM_HEIGHT_PCT_MAX)
+}
+
+/// Track/folder list row height in rem for a given percentage.
+pub fn list_row_height_rem(pct: u16) -> f32 {
+    LIST_ROW_HEIGHT_REM * clamp_list_item_height_pct(pct) as f32 / 100.0
 }
 
 fn default_cassette_shell() -> String {
@@ -149,6 +176,7 @@ impl Default for Settings {
             floating_height: None,
             last_track: String::new(),
             last_position_ms: 0,
+            list_item_height_pct: default_list_item_height_pct(),
         }
     }
 }
@@ -196,6 +224,7 @@ impl Settings {
         self.theme = crate::ui::theme::sanitize_theme_name(&self.theme).to_string();
         self.cassette_shell = crate::ui::cassette::CassetteShellColor::sanitize_setting(&self.cassette_shell).to_string();
         self.window_mode = WindowMode::sanitize_setting(&self.window_mode).to_string();
+        self.list_item_height_pct = clamp_list_item_height_pct(self.list_item_height_pct);
         if self.window_width.is_some_and(|w| w <= 0) || self.window_height.is_some_and(|h| h <= 0) {
             self.window_x = None;
             self.window_y = None;
@@ -519,5 +548,56 @@ mod tests {
         }.sanitized();
         assert_eq!(bad.window_mode, "Normal");
         assert!(bad.saved_window_rect().is_none());
+    }
+}
+
+#[cfg(test)]
+mod list_item_height_tests {
+    use super::*;
+
+    #[test]
+    fn list_item_height_defaults_to_100() {
+        assert_eq!(Settings::default().list_item_height_pct, 100);
+        assert_eq!(default_list_item_height_pct(), LIST_ITEM_HEIGHT_PCT_DEFAULT);
+    }
+
+    #[test]
+    fn list_item_height_is_clamped_to_50_200() {
+        assert_eq!(clamp_list_item_height_pct(0), 50);
+        assert_eq!(clamp_list_item_height_pct(49), 50);
+        assert_eq!(clamp_list_item_height_pct(50), 50);
+        assert_eq!(clamp_list_item_height_pct(100), 100);
+        assert_eq!(clamp_list_item_height_pct(200), 200);
+        assert_eq!(clamp_list_item_height_pct(201), 200);
+        assert_eq!(clamp_list_item_height_pct(u16::MAX), 200);
+        let low: Settings = serde_json::from_str(r#"{ "list_item_height_pct": 10 }"#).unwrap();
+        assert_eq!(low.sanitized().list_item_height_pct, 50);
+        let high: Settings = serde_json::from_str(r#"{ "list_item_height_pct": 900 }"#).unwrap();
+        assert_eq!(high.sanitized().list_item_height_pct, 200);
+    }
+
+    #[test]
+    fn list_item_height_round_trips_and_old_files_default() {
+        let s = Settings { list_item_height_pct: 135, ..Settings::default() };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""list_item_height_pct":135"#));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.list_item_height_pct, 135);
+        assert_eq!(back.sanitized().list_item_height_pct, 135);
+        // Files written before this setting existed have no key: they load with 100 %.
+        let old: Settings = serde_json::from_str(r#"{ "volume": 0.5, "ui_zoom": 1.2 }"#).unwrap();
+        assert_eq!(old.list_item_height_pct, 100);
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.list_item_height_pct, 100);
+    }
+
+    #[test]
+    fn list_row_height_scales_with_percentage() {
+        assert!((list_row_height_rem(100) - 1.5).abs() < 1e-6);
+        assert!((list_row_height_rem(50) - 0.75).abs() < 1e-6);
+        assert!((list_row_height_rem(200) - 3.0).abs() < 1e-6);
+        // Out-of-range values are clamped before scaling.
+        assert!((list_row_height_rem(10) - 0.75).abs() < 1e-6);
+        assert!((list_row_height_rem(1000) - 3.0).abs() < 1e-6);
     }
 }

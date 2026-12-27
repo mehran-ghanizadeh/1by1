@@ -193,7 +193,7 @@ fun WinTextButton(
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        androidx.compose.material3.Text(
+        com.onebyone.player.ui.theme.Text(
             text = label,
             color = textColor.copy(alpha = if (enabled) 1f else 0.5f),
             fontSize = 13.sp,

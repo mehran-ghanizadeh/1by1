@@ -122,6 +122,8 @@ pub struct PlayerState {
     pub floating_rect: Option<crate::platform::SavedWindowRect>,
     pub last_track: String,
     pub last_position_ms: u64,
+    /// Height of the track/folder list rows, as a percentage of the default (70..=160).
+    pub list_item_height_pct: u16,
     /// Active background vocal/instrumental stem separation job, if any.
     pub separation_job: Option<crate::audio::separation::SeparationJob>,
     rng: Rng,
@@ -170,6 +172,7 @@ impl PlayerState {
             floating_rect: settings.saved_floating_rect(),
             last_track: settings.last_track.clone(),
             last_position_ms: settings.last_position_ms,
+            list_item_height_pct: super::settings::clamp_list_item_height_pct(settings.list_item_height_pct),
             separation_job: None,
             notice: None,
             rng: Rng::from_time(),
@@ -419,6 +422,15 @@ impl PlayerState {
     pub fn set_always_on_top(&mut self, enabled: bool) {
         if self.always_on_top != enabled {
             self.always_on_top = enabled;
+            self.persist();
+        }
+    }
+
+    /// Sets the list row height percentage (clamped to 70..=160) and saves it.
+    pub fn set_list_item_height_pct(&mut self, pct: u16) {
+        let pct = super::settings::clamp_list_item_height_pct(pct);
+        if self.list_item_height_pct != pct {
+            self.list_item_height_pct = pct;
             self.persist();
         }
     }
@@ -1081,6 +1093,7 @@ impl PlayerState {
             floating_height: self.floating_rect.map(|r| r.height),
             last_track: self.last_track.clone(),
             last_position_ms: self.last_position_ms,
+            list_item_height_pct: self.list_item_height_pct,
         }
     }
 

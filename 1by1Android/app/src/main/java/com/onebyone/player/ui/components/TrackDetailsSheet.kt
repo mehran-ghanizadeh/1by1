@@ -1,7 +1,6 @@
 package com.onebyone.player.ui.components
 
 import android.graphics.BitmapFactory
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,7 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
+import com.onebyone.player.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -106,7 +105,7 @@ fun TrackDetailsSheet(
         Formatters.parentFolderForDisplay(details.filePath, details.uri, details.displayName)?.let { add("Path" to it) }
     }
 
-    BackHandler(enabled = true) { onDismiss() }
+    // Back is handled centrally by MainScreen (single Back closes this page, quick double-Back closes the activity).
 
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -181,11 +180,13 @@ fun TrackDetailsSheet(
         // Body: fixed cover on the left, scrollable metadata on the right.
         BoxWithConstraints(modifier = Modifier.fillMaxWidth().weight(1f)) {
             // Constraints are measured in the scaled density, so this honours the 80–140 % UI scale.
-            val artSize = when {
+            val preferredArtSize = when {
                 maxHeight < 360.dp -> 72.dp
                 maxWidth < 360.dp -> 88.dp
                 else -> 104.dp
             }
+            // Cover art is never wider than 25 % of the available details width.
+            val artSize = minOf(preferredArtSize, maxWidth * 0.25f)
             val coverShape = RoundedCornerShape(4.dp)
             Row(
                 modifier = Modifier.fillMaxSize(),
