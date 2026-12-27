@@ -406,7 +406,7 @@ private fun FontDropdownRow(
                             Modifier.size(8.dp).clip(CircleShape)
                                 .then(if (sel) Modifier.background(palette.accent) else Modifier),
                         )
-                        Text(opt, color = if (sel) palette.accent else palette.fg, fontSize = 12.5.sp, maxLines = 1)
+                        Text(opt, color = if (sel) palette.accent else palette.fg, fontSize = 12.5.sp, fontFamily = OneByOneFonts.fontFamilyFor(opt), maxLines = 1)
                     }
                 }
             }

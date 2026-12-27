@@ -147,7 +147,7 @@ fun TrackDetailsSheet(
                     .flatClickable(onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
-                WinIcon(WinIcons.ChevronLeft, palette.fg, 16.dp, contentDescription = "Back")
+                WinIcon(WinIcons.Back, palette.fg, 16.dp, contentDescription = "Back")
             }
             Column(
                 modifier = Modifier

@@ -1,10 +1,14 @@
 package com.onebyone.player
 
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontListFontFamily
+import androidx.compose.ui.text.font.ResourceFont
 import com.onebyone.player.model.ListItemHeight
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.ui.theme.OneByOneFonts
 import com.onebyone.player.ui.theme.ScriptFont
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -14,14 +18,24 @@ import java.security.MessageDigest
 
 class FontSelectionAndItemHeightTest {
 
-    private fun assetsDir(): File {
+    private fun resFontDir(): File {
         val candidates = listOf(
-            File("src/main/assets"),
-            File("app/src/main/assets"),
-            File("../app/src/main/assets"),
+            File("src/main/res/font"),
+            File("app/src/main/res/font"),
+            File("../app/src/main/res/font"),
         )
         return candidates.firstOrNull { it.isDirectory }
-            ?: throw AssertionError("assets dir not found from " + File(".").absolutePath)
+            ?: throw AssertionError("res/font dir not found from " + File(".").absolutePath)
+    }
+
+    private fun javaRootDir(): File {
+        val candidates = listOf(
+            File("src/main/java/com/onebyone/player"),
+            File("app/src/main/java/com/onebyone/player"),
+            File("../app/src/main/java/com/onebyone/player"),
+        )
+        return candidates.firstOrNull { it.isDirectory }
+            ?: throw AssertionError("java root dir not found from " + File(".").absolutePath)
     }
 
     private fun sha(f: File): String =
@@ -35,32 +49,72 @@ class FontSelectionAndItemHeightTest {
     }
 
     @Test
-    fun everySelectableFontHasItsOwnRealBundledFile() {
-        val dir = assetsDir()
+    fun everySelectableFontHasItsOwnRealBundledResourceFile() {
+        val dir = resFontDir()
         val hashes = mutableMapOf<String, String>()
         val selectable = (OneByOneFonts.ENGLISH_OPTIONS + OneByOneFonts.PERSIAN_OPTIONS).filter { it != OneByOneFonts.SYSTEM }.distinct()
         assertEquals(10, selectable.size)
         for (name in selectable) {
-            val spec = OneByOneFonts.assetSpecFor(name)
-            assertNotNull("no asset mapping for $name", spec)
-            for (path in listOf(spec!!.regular, spec.bold)) {
-                val f = File(dir, path)
-                assertTrue("missing font asset $path for $name", f.isFile)
-                assertTrue("font asset $path too small", f.length() > 10_000)
-                assertTrue("font asset $path is not a TTF/OTF", isTrueType(f))
-                hashes[path] = sha(f)
+            val spec = OneByOneFonts.resourceSpecFor(name)
+            assertNotNull("no resource mapping for $name", spec)
+            for (fileName in listOf(spec!!.regularFile, spec.boldFile)) {
+                val f = File(dir, fileName)
+                assertTrue("missing font resource $fileName for $name", f.isFile)
+                assertTrue("font resource $fileName too small", f.length() > 10_000)
+                assertTrue("font resource $fileName is not a TTF/OTF", isTrueType(f))
+                hashes[fileName] = sha(f)
             }
         }
         // Regular faces of different families must be distinct files (no name mapped to the same font).
-        val regularHashes = selectable.map { sha(File(dir, OneByOneFonts.assetSpecFor(it)!!.regular)) }
+        val regularHashes = selectable.map { sha(File(dir, OneByOneFonts.resourceSpecFor(it)!!.regularFile)) }
         assertEquals("two selectable fonts share the same file", regularHashes.size, regularHashes.toSet().size)
+    }
+
+    @Test
+    fun everySelectableFontResolvesToDistinctResourceFontFamily() {
+        val selectable = (OneByOneFonts.ENGLISH_OPTIONS + OneByOneFonts.PERSIAN_OPTIONS)
+            .filter { it != OneByOneFonts.SYSTEM }
+            .distinct()
+        val families = selectable.map { name ->
+            val family = OneByOneFonts.fontFamilyFor(name)
+            assertNotEquals("$name must not fall back to SansSerif", FontFamily.SansSerif, family)
+            assertTrue("$name must be a FontListFontFamily", family is FontListFontFamily)
+            val fonts = (family as FontListFontFamily).fonts
+            assertTrue("$name must provide at least Regular and Bold", fonts.size >= 2)
+            assertTrue(
+                "$name must use ResourceFont (res/font/) rather than AndroidAssetFont",
+                fonts.all { it is ResourceFont },
+            )
+            family
+        }
+        assertEquals("all 10 selectable fonts must produce distinct FontFamily instances", selectable.size, families.toSet().size)
+        assertEquals(FontFamily.SansSerif, OneByOneFonts.fontFamilyFor(OneByOneFonts.SYSTEM))
+    }
+
+    @Test
+    fun uiFilesNeverImportMaterial3TextDirectly() {
+        val uiRoot = File(javaRootDir(), "ui")
+        val offenders = uiRoot.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .filter { it.readText().contains("import androidx.compose.material3.Text") }
+            .map { it.name }
+            .toList()
+        assertTrue("UI files must use com.onebyone.player.ui.theme.Text, found material3.Text in: $offenders", offenders.isEmpty())
+    }
+
+    @Test
+    fun oneByOneFontsDoesNotUseBrokenAssetFontLoader() {
+        val src = File(javaRootDir(), "ui/theme/OneByOneFonts.kt").readText()
+        assertFalse("OneByOneFonts must not use context.assets / AndroidAssetFont", src.contains("context.assets"))
+        assertTrue("OneByOneFonts must load fonts via R.font resources", src.contains("R.font.open_sans_regular"))
+        assertTrue("OneByOneFonts must load Persian fonts via R.font resources", src.contains("R.font.vazirmatn_regular"))
     }
 
     @Test
     fun systemOptionIsTheOnlyOneWithoutBundledFile() {
         assertTrue(OneByOneFonts.ENGLISH_OPTIONS.contains(OneByOneFonts.SYSTEM))
         assertTrue(OneByOneFonts.PERSIAN_OPTIONS.contains(OneByOneFonts.SYSTEM))
-        assertEquals(null, OneByOneFonts.assetSpecFor(OneByOneFonts.SYSTEM))
+        assertEquals(null, OneByOneFonts.resourceSpecFor(OneByOneFonts.SYSTEM))
     }
 
     @Test

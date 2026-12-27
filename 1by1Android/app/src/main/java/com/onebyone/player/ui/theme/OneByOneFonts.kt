@@ -2,13 +2,16 @@ package com.onebyone.player.ui.theme
 
 import android.content.Context
 import android.graphics.Typeface
+import androidx.annotation.FontRes
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import java.util.concurrent.ConcurrentHashMap
+import androidx.core.content.res.ResourcesCompat
+import com.onebyone.player.R
 
 /** Which of the two user-selected fonts a run of text is drawn with. */
 enum class ScriptFont { ENGLISH, PERSIAN }
@@ -39,70 +42,126 @@ object OneByOneFonts {
         SYSTEM,
     )
 
-    data class FontAssetSpec(
-        val regular: String,
-        val bold: String,
+    data class FontResourceSpec(
+        @FontRes val regularRes: Int,
+        @FontRes val boldRes: Int,
+        val regularFile: String,
+        val boldFile: String,
+        @FontRes val italicRes: Int? = null,
+        @FontRes val boldItalicRes: Int? = null,
     )
 
-    private val ASSET_MAP: Map<String, FontAssetSpec> = mapOf(
-        "Open Sans" to FontAssetSpec("fonts/OpenSans-Regular.ttf", "fonts/OpenSans-Bold.ttf"),
-        "Google Sans" to FontAssetSpec("fonts/GoogleSans-Regular.ttf", "fonts/GoogleSans-Bold.ttf"),
-        "Calibri" to FontAssetSpec("fonts/Calibri-Regular.ttf", "fonts/Calibri-Bold.ttf"),
-        "Verdana" to FontAssetSpec("fonts/Verdana-Regular.ttf", "fonts/Verdana-Bold.ttf"),
-        "Vazirmatn" to FontAssetSpec("fonts/Vazirmatn-Regular.ttf", "fonts/Vazirmatn-Bold.ttf"),
-        "Alibaba" to FontAssetSpec("fonts/Alibaba-Regular.ttf", "fonts/Alibaba-Bold.ttf"),
-        "Estedad" to FontAssetSpec("fonts/Estedad-Regular.ttf", "fonts/Estedad-Bold.ttf"),
-        "Samim" to FontAssetSpec("fonts/Samim-Regular.ttf", "fonts/Samim-Bold.ttf"),
-        "Parastoo" to FontAssetSpec("fonts/Parastoo-Regular.ttf", "fonts/Parastoo-Bold.ttf"),
-        "Sahel" to FontAssetSpec("fonts/Sahel-Regular.ttf", "fonts/Sahel-Bold.ttf"),
+    private val RESOURCE_MAP: Map<String, FontResourceSpec> = mapOf(
+        "Open Sans" to FontResourceSpec(
+            regularRes = R.font.open_sans_regular,
+            boldRes = R.font.open_sans_bold,
+            regularFile = "open_sans_regular.ttf",
+            boldFile = "open_sans_bold.ttf",
+            italicRes = R.font.open_sans_italic,
+            boldItalicRes = R.font.open_sans_bold_italic,
+        ),
+        "Google Sans" to FontResourceSpec(
+            regularRes = R.font.google_sans_regular,
+            boldRes = R.font.google_sans_bold,
+            regularFile = "google_sans_regular.ttf",
+            boldFile = "google_sans_bold.ttf",
+            italicRes = R.font.google_sans_italic,
+            boldItalicRes = R.font.google_sans_bold_italic,
+        ),
+        "Calibri" to FontResourceSpec(
+            regularRes = R.font.calibri_regular,
+            boldRes = R.font.calibri_bold,
+            regularFile = "calibri_regular.ttf",
+            boldFile = "calibri_bold.ttf",
+            italicRes = R.font.calibri_italic,
+            boldItalicRes = R.font.calibri_bold_italic,
+        ),
+        "Verdana" to FontResourceSpec(
+            regularRes = R.font.verdana_regular,
+            boldRes = R.font.verdana_bold,
+            regularFile = "verdana_regular.ttf",
+            boldFile = "verdana_bold.ttf",
+            italicRes = R.font.verdana_italic,
+            boldItalicRes = R.font.verdana_bold_italic,
+        ),
+        "Vazirmatn" to FontResourceSpec(
+            regularRes = R.font.vazirmatn_regular,
+            boldRes = R.font.vazirmatn_bold,
+            regularFile = "vazirmatn_regular.ttf",
+            boldFile = "vazirmatn_bold.ttf",
+        ),
+        "Alibaba" to FontResourceSpec(
+            regularRes = R.font.alibaba_regular,
+            boldRes = R.font.alibaba_bold,
+            regularFile = "alibaba_regular.ttf",
+            boldFile = "alibaba_bold.ttf",
+        ),
+        "Estedad" to FontResourceSpec(
+            regularRes = R.font.estedad_regular,
+            boldRes = R.font.estedad_bold,
+            regularFile = "estedad_regular.ttf",
+            boldFile = "estedad_bold.ttf",
+        ),
+        "Samim" to FontResourceSpec(
+            regularRes = R.font.samim_regular,
+            boldRes = R.font.samim_bold,
+            regularFile = "samim_regular.ttf",
+            boldFile = "samim_bold.ttf",
+        ),
+        "Parastoo" to FontResourceSpec(
+            regularRes = R.font.parastoo_regular,
+            boldRes = R.font.parastoo_bold,
+            regularFile = "parastoo_regular.ttf",
+            boldFile = "parastoo_bold.ttf",
+        ),
+        "Sahel" to FontResourceSpec(
+            regularRes = R.font.sahel_regular,
+            boldRes = R.font.sahel_bold,
+            regularFile = "sahel_regular.ttf",
+            boldFile = "sahel_bold.ttf",
+        ),
     )
 
-    fun assetSpecFor(fontName: String): FontAssetSpec? = ASSET_MAP[fontName]
+    private val FAMILY_MAP: Map<String, FontFamily> = RESOURCE_MAP.mapValues { (_, spec) ->
+        val fonts = buildList {
+            add(Font(resId = spec.regularRes, weight = FontWeight.Normal, style = FontStyle.Normal))
+            add(Font(resId = spec.boldRes, weight = FontWeight.Bold, style = FontStyle.Normal))
+            spec.italicRes?.let { add(Font(resId = it, weight = FontWeight.Normal, style = FontStyle.Italic)) }
+            spec.boldItalicRes?.let { add(Font(resId = it, weight = FontWeight.Bold, style = FontStyle.Italic)) }
+        }
+        FontFamily(fonts)
+    }
 
-    fun allBundledAssetPaths(): List<String> =
-        ASSET_MAP.values.flatMap { listOf(it.regular, it.bold) }
+    fun resourceSpecFor(fontName: String): FontResourceSpec? = RESOURCE_MAP[fontName]
 
-    private val familyCache = ConcurrentHashMap<String, FontFamily>()
-    private val typefaceCache = ConcurrentHashMap<String, Typeface>()
+    fun allBundledResourceFiles(): List<String> =
+        RESOURCE_MAP.values.flatMap { listOf(it.regularFile, it.boldFile) }
 
     /**
-     * Compose FontFamily for one selectable font name, loaded straight from the bundled asset
-     * (regular + bold). "System" (or an unknown name) resolves to the platform sans-serif.
+     * Compose FontFamily for one selectable font name, backed by standard Android `res/font/`
+     * resources (loaded via `ResourcesCompat.getFont`, avoiding `AndroidAssetFont` /
+     * `Typeface.Builder.setFontVariationSettings` issues on static TTFs).
+     * "System" (or an unknown name) resolves to the platform sans-serif.
      */
-    fun fontFamilyFor(context: Context, fontName: String): FontFamily {
-        val spec = ASSET_MAP[fontName] ?: return FontFamily.SansSerif
-        familyCache[fontName]?.let { return it }
-        val family = try {
-            val assets = context.assets
-            // Fail fast (and fall back) if an asset is missing instead of failing later during layout.
-            assets.open(spec.regular).close()
-            assets.open(spec.bold).close()
-            FontFamily(
-                Font(spec.regular, assets, FontWeight.Normal),
-                Font(spec.bold, assets, FontWeight.Bold),
-            )
-        } catch (_: Throwable) {
-            FontFamily.SansSerif
-        }
-        familyCache[fontName] = family
-        return family
-    }
+    fun fontFamilyFor(fontName: String): FontFamily =
+        FAMILY_MAP[fontName] ?: FontFamily.SansSerif
+
+    /** Overload kept for call-site compatibility. */
+    fun fontFamilyFor(@Suppress("UNUSED_PARAMETER") context: Context, fontName: String): FontFamily =
+        fontFamilyFor(fontName)
 
     /** Platform Typeface (regular or bold) for canvas / notification drawing. */
     fun typefaceFor(context: Context, fontName: String, bold: Boolean): Typeface {
-        val spec = ASSET_MAP[fontName]
-        val base: Typeface = if (spec == null) {
-            Typeface.SANS_SERIF
-        } else {
-            val path = if (bold) spec.bold else spec.regular
-            typefaceCache[path] ?: try {
-                Typeface.createFromAsset(context.assets, path).also { typefaceCache[path] = it }
-            } catch (_: Throwable) {
-                Typeface.SANS_SERIF
-            }
+        val spec = RESOURCE_MAP[fontName]
+        if (spec == null) {
+            return if (bold) Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) else Typeface.SANS_SERIF
         }
-        // Bundled bold files are already bold; only synthesise bold for the system font.
-        return if (bold && spec == null) Typeface.create(base, Typeface.BOLD) else base
+        val resId = if (bold) spec.boldRes else spec.regularRes
+        return try {
+            ResourcesCompat.getFont(context, resId) ?: Typeface.SANS_SERIF
+        } catch (_: Throwable) {
+            Typeface.SANS_SERIF
+        }
     }
 
     /** Kept for source compatibility: returns the English family (script spans pick the Persian one). */

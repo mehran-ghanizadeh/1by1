@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.TextUnit
  * Drop-in replacement for Material 3 [androidx.compose.material3.Text] that draws Latin characters
  * with the English font selected in Settings and Persian/Arabic characters with the selected
  * Persian font (per-script spans), so mixed titles honour both choices.
+ * When [fontFamily] is explicitly provided, it is respected directly without script-span override.
  */
 @Composable
 fun Text(
@@ -46,15 +47,17 @@ fun Text(
 ) {
     val english = LocalEnglishFontFamily.current
     val persian = LocalPersianFontFamily.current
-    val annotated = remember(text, english, persian) { OneByOneFonts.scriptAnnotated(text, english, persian) }
-    Text(
-        text = annotated,
+    val annotated = remember(text, english, persian, fontFamily) {
+        if (fontFamily != null) AnnotatedString(text) else OneByOneFonts.scriptAnnotated(text, english, persian)
+    }
+    RenderText(
+        annotated = annotated,
+        defaultFontFamily = fontFamily ?: english,
         modifier = modifier,
         color = color,
         fontSize = fontSize,
         fontStyle = fontStyle,
         fontWeight = fontWeight,
-        fontFamily = fontFamily,
         letterSpacing = letterSpacing,
         textDecoration = textDecoration,
         textAlign = textAlign,
@@ -94,6 +97,47 @@ fun Text(
     val annotated = remember(text, english, persian, fontFamily) {
         if (fontFamily != null) text else withScriptFonts(text, english, persian)
     }
+    RenderText(
+        annotated = annotated,
+        defaultFontFamily = fontFamily ?: english,
+        modifier = modifier,
+        color = color,
+        fontSize = fontSize,
+        fontStyle = fontStyle,
+        fontWeight = fontWeight,
+        letterSpacing = letterSpacing,
+        textDecoration = textDecoration,
+        textAlign = textAlign,
+        lineHeight = lineHeight,
+        overflow = overflow,
+        softWrap = softWrap,
+        maxLines = maxLines,
+        minLines = minLines,
+        onTextLayout = onTextLayout,
+        style = style,
+    )
+}
+
+@Composable
+private fun RenderText(
+    annotated: AnnotatedString,
+    defaultFontFamily: FontFamily,
+    modifier: Modifier,
+    color: Color,
+    fontSize: TextUnit,
+    fontStyle: FontStyle?,
+    fontWeight: FontWeight?,
+    letterSpacing: TextUnit,
+    textDecoration: TextDecoration?,
+    textAlign: TextAlign?,
+    lineHeight: TextUnit,
+    overflow: TextOverflow,
+    softWrap: Boolean,
+    maxLines: Int,
+    minLines: Int,
+    onTextLayout: ((TextLayoutResult) -> Unit)?,
+    style: TextStyle,
+) {
     val resolvedColor = color.takeOrElse { style.color.takeOrElse { LocalContentColor.current } }
     val merged = style.merge(
         TextStyle(
@@ -102,7 +146,7 @@ fun Text(
             fontWeight = fontWeight,
             textAlign = textAlign ?: TextAlign.Unspecified,
             lineHeight = lineHeight,
-            fontFamily = fontFamily ?: english,
+            fontFamily = defaultFontFamily,
             textDecoration = textDecoration,
             fontStyle = fontStyle,
             letterSpacing = letterSpacing,

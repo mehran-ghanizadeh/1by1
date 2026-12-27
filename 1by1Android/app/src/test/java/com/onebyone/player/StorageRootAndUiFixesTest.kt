@@ -64,10 +64,10 @@ class StorageRootAndUiFixesTest {
     @Test
     fun fonts_allConfiguredOptionsMapToExistingBundledAssets() {
         val assetsRoot = listOf(
-            File("src/main/assets"),
-            File("app/src/main/assets"),
+            File("src/main/res/font"),
+            File("app/src/main/res/font"),
         ).firstOrNull { it.isDirectory }
-        assertNotNull("Expected app/src/main/assets directory to exist", assetsRoot)
+        assertNotNull("Expected app/src/main/res/font directory to exist", assetsRoot)
 
         val nonSystem = (OneByOneFonts.ENGLISH_OPTIONS + OneByOneFonts.PERSIAN_OPTIONS)
             .filter { it != OneByOneFonts.SYSTEM }
@@ -75,10 +75,10 @@ class StorageRootAndUiFixesTest {
 
         assertTrue(nonSystem.isNotEmpty())
         for (fontName in nonSystem) {
-            val spec = OneByOneFonts.assetSpecFor(fontName)
+            val spec = OneByOneFonts.resourceSpecFor(fontName)
             assertNotNull("Missing asset spec for font: $fontName", spec)
-            val regFile = File(assetsRoot!!, spec!!.regular)
-            val boldFile = File(assetsRoot, spec.bold)
+            val regFile = File(assetsRoot!!, spec!!.regularFile)
+            val boldFile = File(assetsRoot, spec.boldFile)
             assertTrue("Missing regular TTF for $fontName at ${regFile.path}", regFile.isFile && regFile.length() > 1000L)
             assertTrue("Missing bold TTF for $fontName at ${boldFile.path}", boldFile.isFile && boldFile.length() > 1000L)
         }
