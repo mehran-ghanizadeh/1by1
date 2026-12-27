@@ -677,6 +677,28 @@ fun MainScreen(
                                             }
                                         }
                                     }
+                                    // Narrow screens: from the far right edge moving left:
+                                    // mini cassette -> Repeat -> Shuffle.
+                                    if (compactTransport) {
+                                        WinIconButton(
+                                            WinIcons.Shuffle,
+                                            "Shuffle",
+                                            onToggleShuffle,
+                                            side = 32.dp,
+                                            iconSize = 16.dp,
+                                            tint = if (playback.shuffle) palette.accent else palette.fg,
+                                            underline = playback.shuffle,
+                                        )
+                                        WinIconButton(
+                                            if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                            "Repeat",
+                                            onCycleRepeat,
+                                            side = 32.dp,
+                                            iconSize = 16.dp,
+                                            tint = if (repeatOn) palette.accent else palette.fg,
+                                            underline = repeatOn,
+                                        )
+                                    }
                                     val res = cassetteRes
                                     if (res != null) {
                                         CassetteImage(
@@ -691,28 +713,6 @@ fun MainScreen(
                                                     showEqSheet = false
                                                     showSettingsSheet = false
                                                 },
-                                        )
-                                    }
-                                    // Narrow screens: Shuffle & Repeat sit at the very far right edge,
-                                    // after the mini cassette bar.
-                                    if (compactTransport) {
-                                        WinIconButton(
-                                            if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
-                                            "Repeat",
-                                            onCycleRepeat,
-                                            side = 32.dp,
-                                            iconSize = 16.dp,
-                                            tint = if (repeatOn) palette.accent else palette.fg,
-                                            underline = repeatOn,
-                                        )
-                                        WinIconButton(
-                                            WinIcons.Shuffle,
-                                            "Shuffle",
-                                            onToggleShuffle,
-                                            side = 32.dp,
-                                            iconSize = 16.dp,
-                                            tint = if (playback.shuffle) palette.accent else palette.fg,
-                                            underline = playback.shuffle,
                                         )
                                     }
                                 }

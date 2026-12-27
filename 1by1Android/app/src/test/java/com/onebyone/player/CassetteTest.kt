@@ -449,4 +449,64 @@ class CassetteTest {
             assertTrue(sy > CassetteVector.SHELL_T && sy < CassetteVector.SHELL_B)
         }
     }
+    @Test
+    fun reelSpindleCentresAndEmptyCavityAreHollowLikeWindows() {
+        val src = findSource("ui/cassette/CassetteVector.kt")
+        // The reel holes + central cavity are clipped OUT of the shell (and its shadow), so they are
+        // fully transparent instead of being filled with the old dark cavity colour.
+        assertTrue(src.contains("canvas.clipOutPath(openingsPath)"))
+        assertFalse(src.contains("Color.rgb(24, 19, 36)"))
+        // Tape is only drawn inside the central cavity, never inside the reel holes.
+        assertTrue(src.contains("drawTape(canvas, cavityPath, progress, style.tapeIndex)"))
+        assertFalse(src.contains("drawTape(canvas, openingsPath"))
+        // The rim strokes around the openings are drawn after the clip-out ends, so they stay intact.
+        val clipEnd = src.indexOf("// end of the openings clip-out")
+        val rims = src.indexOf("// Crisp dark-tinted outlines framing the reel cutouts")
+        assertTrue(clipEnd in 1 until rims)
+        // Both reel layers are hollow rings (even-odd outer + inner circle) united with the 6 teeth,
+        // so the spindle interior stays empty.
+        val dark = src.substring(src.indexOf("private val reelDarkOutlinePath"), src.indexOf("private val reelWhitePath"))
+        assertTrue(dark.contains("Path.FillType.EVEN_ODD"))
+        assertTrue(dark.contains("addCircle(0f, 0f, REEL_DARK_INNER_R, Path.Direction.CW)"))
+        assertTrue(dark.contains("REEL_DARK_TOOTH_TIP_R, -halfW"))
+        val white = src.substring(src.indexOf("private val reelWhitePath"), src.indexOf("private fun drawReel"))
+        assertTrue(white.contains("Path.FillType.EVEN_ODD"))
+        assertTrue(white.contains("addCircle(0f, 0f, REEL_RING_INNER_R, Path.Direction.CW)"))
+        val reel = src.substring(src.indexOf("private fun drawReel"), src.indexOf("private fun drawTrapezoid"))
+        assertFalse(reel.contains("drawCircle"))
+
+        // Geometry: the centre of each reel and the area between the teeth (r < 24.5) is outside
+        // every reel layer, while the white ring (44.5..51.5) and the teeth are covered.
+        val darkToothTip = 24.5f
+        val darkInner = 37.5f
+        for ((cx, cy) in listOf(CassetteModel.REEL_LEFT, CassetteModel.REEL_RIGHT)) {
+            // centre is inside the punched reel hole
+            assertTrue(CassetteVector.REEL_HOLE_R > darkInner)
+            // spindle interior radius is smaller than the innermost reel ink
+            assertTrue(darkToothTip < CassetteVector.REEL_TOOTH_TIP_R)
+            assertTrue(cx > CassetteVector.SHELL_L && cx < CassetteVector.SHELL_R)
+            assertTrue(cy > CassetteVector.SHELL_T && cy < CassetteVector.SHELL_B)
+        }
+        // Reel holes do not overlap the central cavity, so the tape never reaches the reel centres.
+        val (lx, _) = CassetteModel.REEL_LEFT
+        val (rx, _) = CassetteModel.REEL_RIGHT
+        assertTrue(lx + CassetteVector.REEL_HOLE_R < CassetteVector.CAVITY[0])
+        assertTrue(rx - CassetteVector.REEL_HOLE_R > CassetteVector.CAVITY[2])
+        // White ring band is opaque ink; centre is not.
+        assertTrue(CassetteVector.REEL_RING_INNER_R > darkInner)
+    }
+
+    @Test
+    fun narrowTrackListPutsShuffleThenRepeatThenMiniCassetteAtTheRight() {
+        val main = findSource("ui/MainScreen.kt")
+        val start = main.indexOf("if (!cassetteExpanded) {")
+        val end = main.indexOf("} else if (compactTransport) {", start)
+        assertTrue(start in 1 until end)
+        val row = main.substring(start, end)
+        val shuffle = row.indexOf("WinIcons.Shuffle")
+        val repeat = row.indexOf("\"Repeat\"")
+        val cassette = row.indexOf("CassetteImage(")
+        assertTrue(shuffle in 1 until repeat)
+        assertTrue(repeat in 1 until cassette)
+    }
 }

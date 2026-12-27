@@ -49,7 +49,11 @@ object CassetteVector {
     const val WINFRAME_L = 205f; const val WINFRAME_T = 204f; const val WINFRAME_R = 774f; const val WINFRAME_B = 369f
     const val WINFRAME_RADIUS = 8f
 
-    /** Openings through which the tape is visible: two reel holes + the central cavity. */
+    /**
+     * Openings punched completely transparent through the shell (exactly like the Windows
+     * `punch_dynamic`): two reel holes + the central cavity. The app background shows through
+     * the reel spindle centres and through the empty part of the central window.
+     */
     const val REEL_HOLE_R = 52.5f
     val CAVITY = floatArrayOf(366.5f, 234f, 611.5f, 340f)
 
@@ -244,6 +248,13 @@ object CassetteVector {
         }
     }
 
+    /** Only the central viewing cavity: the wound tape is visible there, never inside the reel holes. */
+    private val cavityPath: Path by lazy {
+        Path().apply {
+            addRoundRect(RectF(CAVITY[0], CAVITY[1], CAVITY[2], CAVITY[3]), CassetteModel.WIN_RADIUS, CassetteModel.WIN_RADIUS, Path.Direction.CW)
+        }
+    }
+
     private val openingsPath: Path by lazy {
         Path().apply {
             val (lx, ly) = CassetteModel.REEL_LEFT
@@ -277,6 +288,12 @@ object CassetteVector {
      * [angleDeg] rotates the reels clockwise.
      */
     fun draw(canvas: Canvas, style: CassetteStyle, progress: Float, angleDeg: Float, shadow: Boolean) {
+        // Punch the two reel holes + central cavity out of everything drawn for the shell (including
+        // the soft shadow), so they stay fully transparent on every GPU and on the Compose canvas.
+        // clipOutPath is used instead of PorterDuff CLEAR, which is unreliable on hardware canvases.
+        canvas.save()
+        canvas.clipOutPath(openingsPath)
+
         if (shadow) drawShadow(canvas)
         val shellIndex = style.shellIndex
         val base = shellBaseRgb(shellIndex)
@@ -342,12 +359,21 @@ object CassetteVector {
         stroke.strokeWidth = 7.5f
         canvas.drawPath(windowFramePath, stroke)
 
-        // Openings: dark cavity, then progress-driven brown magnetic tape spools.
-        fill.color = Color.rgb(24, 19, 36)
-        canvas.drawPath(openingsPath, fill)
-        drawTape(canvas, openingsPath, progress, style.tapeIndex)
 
-        // Delicate 6-tooth white reels with dark inner contour.
+        // 4. Wide bottom raised trapezoid (head bridge) with 13 ribs & 4 circular holes.
+        drawTrapezoid(canvas, base, border)
+
+        // 5. Four delicate corner screws (always neutral silver with 45-degree Phillips cross).
+        for ((sx, sy) in SCREWS) drawScrew(canvas, sx, sy, border)
+
+        canvas.restore()
+        canvas.restore() // end of the openings clip-out
+
+        // Progress-driven magnetic tape spools, visible only through the central cavity.
+        drawTape(canvas, cavityPath, progress, style.tapeIndex)
+
+        // Delicate 6-tooth white reels with dark inner contour. Both layers are hollow
+        // (ring + 6 teeth), so the spindle centre (r < 24.5) stays transparent.
         drawReel(canvas, CassetteModel.REEL_LEFT, angleDeg)
         drawReel(canvas, CassetteModel.REEL_RIGHT, angleDeg)
 
@@ -364,14 +390,6 @@ object CassetteVector {
             RectF(CAVITY[0] - 2f, CAVITY[1] - 2f, CAVITY[2] + 2f, CAVITY[3] + 2f),
             5f, 5f, stroke,
         )
-
-        // 4. Wide bottom raised trapezoid (head bridge) with 13 ribs & 4 circular holes.
-        drawTrapezoid(canvas, base, border)
-
-        // 5. Four delicate corner screws (always neutral silver with 45-degree Phillips cross).
-        for ((sx, sy) in SCREWS) drawScrew(canvas, sx, sy, border)
-
-        canvas.restore()
 
         // Crisp dark-tinted outer shell border.
         stroke.shader = null
