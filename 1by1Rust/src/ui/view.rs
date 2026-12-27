@@ -203,7 +203,8 @@ impl PlayerView {
         let tick = cx.spawn(async move |this, cx| {
             let mut step: u32 = 0;
             loop {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let wait_ms = if platform::is_taskbar_thumbnail_active() { 55 } else { 80 };
+                cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
                 step = step.wrapping_add(1);
                 let alive = this.update(cx, |this, cx| {
                     let cmds = platform::drain_media_commands();
@@ -212,15 +213,24 @@ impl PlayerView {
                         this.state.apply_media_command(cmd);
                     }
                     let ticked = this.state.tick();
+                    let playing = this.state.status() == PlaybackStatus::Playing;
+                    let thumb_active = playing && platform::is_taskbar_thumbnail_active();
+                    if thumb_active {
+                        this.cassette.advance(crate::ui::cassette::Motion::Playing, std::time::Instant::now());
+                        this.sync_taskbar_cassette();
+                    }
+                    if step % 25 == 0 {
+                        this.persist_window_session();
+                    }
                     if had_cmds || ticked || platform::has_floating_exit_request() {
                         this.sync_platform_media();
                         cx.notify();
                     } else if this.state.is_separating() {
-                        if this.state.status() == PlaybackStatus::Playing && step % 2 == 0 {
+                        if playing && step % 2 == 0 {
                             this.sync_platform_media();
                         }
                         cx.notify();
-                    } else if this.state.status() == PlaybackStatus::Playing && step % 2 == 0 {
+                    } else if playing && step % 2 == 0 {
                         this.sync_platform_media();
                         cx.notify();
                     }
@@ -477,6 +487,7 @@ impl PlayerView {
             if self.cassette_expanded {
                 self.cassette_area_bounds.set(Bounds::default());
             }
+            self.sync_window_mode();
             cx.notify();
             return;
         }
@@ -2626,6 +2637,75 @@ impl PlayerView {
         };
         platform::set_taskbar_progress(tb_state, fraction);
         platform::update_media_controls(&self.state.media_metadata());
+        self.sync_taskbar_cassette();
+    }
+
+    fn sync_taskbar_cassette(&self) {
+        let status = self.state.status();
+        let total = self.state.duration();
+        let total_secs = total.as_secs();
+        let pos = self.state.position();
+        let elapsed_secs = if status == PlaybackStatus::Stopped { 0 } else { pos.as_secs() };
+        let progress = if let Some(p) = self.seek_preview {
+            p
+        } else if total.is_zero() || status == PlaybackStatus::Stopped {
+            0.0
+        } else {
+            (pos.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let has_track = self.state.now_playing_path().is_some() && status != PlaybackStatus::Stopped;
+        let cover = self
+            .state
+            .now_playing_path()
+            .and_then(|p| self.now_tags.as_ref().filter(|tg| tg.path == p))
+            .and_then(|t| t.cover_thumb.clone());
+        let (title, subtitle) = self
+            .state
+            .now_playing_path()
+            .filter(|_| status != PlaybackStatus::Stopped)
+            .and_then(|p| {
+                let tags = self.now_tags.as_ref().filter(|tg| tg.path == p);
+                crate::ui::cassette::label_lines(
+                    Some(p),
+                    tags.and_then(|t| t.info.title.as_deref()),
+                    tags.and_then(|t| t.info.artist.as_deref()),
+                )
+            })
+            .unwrap_or_default();
+        platform::update_taskbar_cassette(crate::ui::cassette::TaskbarCassetteSnapshot {
+            shell: self.cassette.current_shell(),
+            label_hue: self.cassette.current_hue(),
+            progress,
+            reel_angle_deg: self.cassette.reel_angle(),
+            playing: status == PlaybackStatus::Playing,
+            has_track,
+            elapsed_secs,
+            total_secs,
+            cover,
+            title,
+            subtitle,
+        });
+    }
+
+    fn persist_window_session(&mut self) {
+        let cur = platform::current_window_rect();
+        if self.floating_cassette {
+            self.state.sync_persisted_session(None, cur);
+        } else {
+            self.state.sync_persisted_session(cur, None);
+        }
+    }
+
+    fn sync_window_mode(&mut self) {
+        use crate::state::settings::WindowMode;
+        let mode = if self.floating_cassette {
+            WindowMode::FloatingCassette
+        } else if self.cassette_expanded {
+            WindowMode::ExpandedCassette
+        } else {
+            WindowMode::Normal
+        };
+        self.state.set_window_mode(mode);
     }
 
     // ---------------- row context menu ----------------
@@ -3186,7 +3266,7 @@ impl PlayerView {
         let ready = self.now_tags.as_ref().filter(|t| t.path == path).map(|t| tags_ui::LoadedTags {
             path: t.path.clone(),
             info: t.info.clone(),
-            cover: t.cover.clone(),
+            cover: t.cover.clone(), cover_thumb: t.cover_thumb.clone(),
         });
         let needs_load = ready.is_none();
         self.details = Some(tags_ui::DetailsDialog { path: path.clone(), loaded: ready });
@@ -3503,6 +3583,7 @@ impl PlayerView {
                     // Tint for whatever track is current by now, off the UI thread.
                     let hue = this.update(cx, |this, _| {
                         this.cassette.set_art(art.clone());
+                        platform::set_taskbar_cassette_art(art.clone());
                         let pref = this.state.cassette_shell.clone();
                         this.cassette.set_shell_preference(&pref);
                         this.cassette.mark_requested();
@@ -3611,6 +3692,7 @@ impl PlayerView {
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.cassette_expanded = true;
+                        this.sync_window_mode();
                         this.context_menu = None;
                         this.details = None;
                         this.settings_open = false;
@@ -3702,7 +3784,7 @@ impl PlayerView {
                 cassette_box = cassette_box.child(cassette_overlay_canvas(ov));
             }
             if let Some((line1, line2)) = label_text {
-                let ink = rgb(0x1E1B2E);
+                let ink = rgb(0x111111);
                 let has_cover = label_cover.is_some();
                 if let Some(cover) = label_cover {
                     // Square thumbnail on the left of the label, before the title and filename.
@@ -3745,7 +3827,9 @@ impl PlayerView {
                         .overflow_hidden()
                         .text_size(px(font_px))
                         .line_height(px(font_px * 1.25))
-                        .text_color(ink)
+                        .font_family(if cas::contains_rtl(&text) { "Vazirmatn" } else { "Segoe UI" })
+                        .font_weight(if ix == 0 { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                        .text_color(if ix == 0 { ink } else { rgb(0x202020) })
                         .child(
                             div()
                                 .min_w_0()
@@ -3757,11 +3841,6 @@ impl PlayerView {
                         );
                     // With cover art the lines start right after the thumbnail; otherwise centred.
                     line = if has_cover { line.justify_start() } else { line.justify_center() };
-                    if ix == 0 {
-                        line = line.font_weight(FontWeight::SEMIBOLD).opacity(0.90);
-                    } else {
-                        line = line.opacity(0.78);
-                    }
                     cassette_box = cassette_box.child(line);
                 }
             }
@@ -3791,6 +3870,7 @@ impl PlayerView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.cassette_expanded = false;
+                    this.sync_window_mode();
                     cx.notify();
                 }),
             )
@@ -3810,7 +3890,9 @@ impl PlayerView {
         self.details = None;
         self.prompt = None;
         self.dragging = None;
+        self.persist_window_session();
         self.floating_cassette = true;
+        self.sync_window_mode();
         self.border_applied = None;
         window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
         platform::enter_floating_cassette(
@@ -3827,9 +3909,11 @@ impl PlayerView {
         if !self.floating_cassette {
             return;
         }
+        self.persist_window_session();
         self.floating_cassette = false;
         self.dragging = None;
         self.cassette_expanded = true;
+        self.sync_window_mode();
         self.cassette_area_bounds.set(Bounds::default());
         self.border_applied = None;
         window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
@@ -3911,7 +3995,7 @@ impl PlayerView {
             }
             // Cover art thumbnail + 2-line label text on the cream band.
             if let Some((line1, line2)) = label_text {
-                let ink = rgb(0x1E1B2E);
+                let ink = rgb(0x111111);
                 let has_cover = label_cover.is_some();
                 if let Some(cover) = label_cover {
                     let cr = cas::label_cover_rect(fitted);
@@ -3934,20 +4018,22 @@ impl PlayerView {
                     if text.trim().is_empty() {
                         continue;
                     }
-                    let r = cas::label_line_rect_for(fitted, ix, has_cover);
-                    let font_px = cas::label_font_px(fitted.h, ix);
+                    let r = cas::floating_label_line_rect(fitted, ix, has_cover);
+                    let font_px = cas::floating_label_font_px(fitted.h, ix);
                     let mut line = div()
                         .absolute()
-                        .left(px(r.x - fitted.x))
-                        .top(px(r.y - fitted.y))
-                        .w(px(r.w))
-                        .h(px(r.h))
+                        .left(px((r.x - fitted.x).round()))
+                        .top(px((r.y - fitted.y).round()))
+                        .w(px(r.w.round()))
+                        .h(px(r.h.ceil()))
                         .flex()
-                        .items_end()
+                        .items_center()
                         .overflow_hidden()
                         .text_size(px(font_px))
-                        .line_height(px(font_px * 1.25))
-                        .text_color(ink)
+                        .line_height(px((font_px * 1.12).round()))
+                        .font_family(if cas::contains_rtl(&text) { "Vazirmatn" } else { "Segoe UI" })
+                        .font_weight(if ix == 0 { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                        .text_color(if ix == 0 { ink } else { rgb(0x202020) })
                         .child(
                             div()
                                 .min_w_0()
@@ -3958,11 +4044,6 @@ impl PlayerView {
                                 .child(text),
                         );
                     line = if has_cover { line.justify_start() } else { line.justify_center() };
-                    if ix == 0 {
-                        line = line.font_weight(FontWeight::SEMIBOLD).opacity(0.90);
-                    } else {
-                        line = line.opacity(0.78);
-                    }
                     cassette_box = cassette_box.child(line);
                 }
             }
@@ -3970,8 +4051,7 @@ impl PlayerView {
             // Red-line zone: proportional track seek slider on the lower coloured label band.
             let sr = cas::floating_seek_rect(fitted);
             let frac = seek_fraction.clamp(0.0, 1.0);
-            let thumb_px = (fitted.h * 20.0 / cas::SRC_SIZE.1).clamp(7.0, 22.0);
-            let track_h = (fitted.h * 7.5 / cas::SRC_SIZE.1).clamp(2.5, 9.0);
+            let (track_h, thumb_px) = cas::floating_seek_metrics(fitted.h);
             let seek_bounds = self.seek_bounds.clone();
             let seek_ink = rgb(0x1E1B2E);
             let seek_bar = div()
@@ -4047,14 +4127,8 @@ impl PlayerView {
             let active_color = rgb(pal.active_rgb);
             let pill_bg = gpui::Rgba { r: pal.pill_rgba.0, g: pal.pill_rgba.1, b: pal.pill_rgba.2, a: pal.pill_rgba.3 };
             let hover_bg = gpui::Rgba { r: pal.hover_rgba.0, g: pal.hover_rgba.1, b: pal.hover_rgba.2, a: pal.hover_rgba.3 };
-            let btn_h = (tr.h * 0.84).max(14.0);
-            let btn_w = (btn_h * 1.22).max(16.0);
-            let icon_sz = (tr.h * 0.46).clamp(8.0, 32.0);
-            let play_sz = (icon_sz * 1.16).clamp(9.0, 36.0);
-            let pill_r = (tr.h * 0.36).max(4.0);
-            let btn_r = (btn_h * 0.28).max(3.0);
-            let dot_w = (icon_sz * 0.58).max(4.0);
-            let dot_h = (tr.h * 0.065).clamp(1.5, 3.5);
+            let cas::FloatingTransportMetrics { btn_w, btn_h, icon_sz, play_sz, pill_r, btn_r, dot_w, dot_h } =
+                cas::floating_transport_metrics(tr.w, tr.h);
 
             let make_btn = |id: &'static str,
                             path: &'static str,
@@ -4212,9 +4286,42 @@ impl Render for PlayerView {
             platform::set_window_icon();
             platform::init_media_controls();
             self.icon_applied = platform::main_window_ready();
-            if self.icon_applied && self.state.always_on_top {
-                // Restore the saved "Pin to top" state once the main window exists.
-                platform::set_always_on_top(true);
+            if self.icon_applied {
+                if self.state.always_on_top {
+                    // Restore the saved "Pin to top" state once the main window exists.
+                    platform::set_always_on_top(true);
+                }
+                use crate::state::settings::WindowMode;
+                match self.state.window_mode {
+                    WindowMode::Normal => {
+                        if let Some(r) = self.state.window_rect {
+                            platform::restore_normal_window_rect(r);
+                        }
+                    }
+                    WindowMode::ExpandedCassette => {
+                        if let Some(r) = self.state.window_rect {
+                            platform::restore_normal_window_rect(r);
+                        }
+                        self.cassette_expanded = true;
+                        self.cassette_area_bounds.set(Bounds::default());
+                    }
+                    WindowMode::FloatingCassette => {
+                        use crate::ui::cassette as cas;
+                        self.persist_window_session();
+        self.floating_cassette = true;
+        self.sync_window_mode();
+                        self.border_applied = None;
+                        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                        platform::restore_floating_cassette(
+                            cas::FLOATING_ASPECT as f64,
+                            cas::FLOATING_DEFAULT_W,
+                            cas::FLOATING_MIN_W,
+                            cas::FLOATING_MAX_W,
+                            self.state.floating_rect,
+                            self.state.window_rect,
+                        );
+                    }
+                }
             }
         }
         if self.icon_applied {
@@ -4567,5 +4674,11 @@ impl Render for PlayerView {
             .when_some(self.context_menu.as_ref(), |s, _| s.child(self.render_context_menu(window, cx)))
             .when(self.prompt.is_some(), |s| s.child(self.render_prompt(cx)))
             .into_any_element()
+    }
+}
+
+impl Drop for PlayerView {
+    fn drop(&mut self) {
+        self.persist_window_session();
     }
 }

@@ -32,7 +32,7 @@ object OneByOneFonts {
         SYSTEM,
     )
 
-    private data class FontAssetSpec(
+    data class FontAssetSpec(
         val regular: String,
         val bold: String,
     )
@@ -49,6 +49,11 @@ object OneByOneFonts {
         "Parastoo" to FontAssetSpec("fonts/Parastoo-Regular.ttf", "fonts/Parastoo-Bold.ttf"),
         "Sahel" to FontAssetSpec("fonts/Sahel-Regular.ttf", "fonts/Sahel-Bold.ttf"),
     )
+
+    fun assetSpecFor(fontName: String): FontAssetSpec? = ASSET_MAP[fontName]
+
+    fun allBundledAssetPaths(): List<String> =
+        ASSET_MAP.values.flatMap { listOf(it.regular, it.bold) }
 
     private val cache = ConcurrentHashMap<String, FontFamily>()
 

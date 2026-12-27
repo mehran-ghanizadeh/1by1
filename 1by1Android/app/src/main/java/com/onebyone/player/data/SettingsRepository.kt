@@ -1,6 +1,7 @@
 package com.onebyone.player.data
 
 import android.content.Context
+import com.onebyone.player.model.NotificationArtworkMode
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.RepeatMode
 import com.onebyone.player.ui.cassette.CassetteShellColor
@@ -9,6 +10,7 @@ class SettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences("onebyone_settings", Context.MODE_PRIVATE)
 
     fun load(): PlayerSettings {
+        val viewMode = loadViewMode()
         val gainsRaw = prefs.getString(KEY_EQ_GAINS, null)
         val gains = if (!gainsRaw.isNullOrBlank()) {
             val parsed = gainsRaw.split(',').mapNotNull { it.toFloatOrNull() }
@@ -33,6 +35,14 @@ class SettingsRepository(context: Context) {
             soundFontUri = prefs.getString(KEY_SOUNDFONT_URI, "") ?: "",
             soundFontName = prefs.getString(KEY_SOUNDFONT_NAME, "") ?: "",
             cassetteShell = CassetteShellColor.sanitizeSetting(prefs.getString(KEY_CASSETTE_SHELL, "Random")),
+            notificationArtwork = NotificationArtworkMode.fromStored(
+                prefs.getString(KEY_NOTIFICATION_ARTWORK, NotificationArtworkMode.CASSETTE.name)
+            ),
+            lockscreenCassette = prefs.getBoolean(KEY_LOCKSCREEN_CASSETTE, true),
+            headsetAutoPlay = prefs.getBoolean(KEY_HEADSET_AUTO_PLAY, true),
+            amoledCassetteBg = prefs.getBoolean(KEY_AMOLED_CASSETTE_BG, false),
+            cassetteExpanded = viewMode.cassetteExpanded,
+            cassetteOrientationLocked = viewMode.orientationLocked,
         )
     }
 
@@ -54,7 +64,55 @@ class SettingsRepository(context: Context) {
             .putString(KEY_SOUNDFONT_URI, settings.soundFontUri)
             .putString(KEY_SOUNDFONT_NAME, settings.soundFontName)
             .putString(KEY_CASSETTE_SHELL, CassetteShellColor.sanitizeSetting(settings.cassetteShell))
+            .putString(KEY_NOTIFICATION_ARTWORK, settings.notificationArtwork.name)
+            .putBoolean(KEY_LOCKSCREEN_CASSETTE, settings.lockscreenCassette)
+            .putBoolean(KEY_HEADSET_AUTO_PLAY, settings.headsetAutoPlay)
+            .putBoolean(KEY_AMOLED_CASSETTE_BG, settings.amoledCassetteBg)
+            // View mode is written separately by saveViewMode (immediately on every switch), so a
+            // settings save from a stale snapshot can never overwrite it.
             .apply()
+    }
+
+    /** Current view mode: expanded cassette vs normal list, plus the expanded view's orientation lock. */
+    fun loadViewMode(): SavedViewMode = ViewModeRestore.sanitize(
+        expanded = prefs.getBoolean(KEY_CASSETTE_EXPANDED, false),
+        locked = prefs.getBoolean(KEY_CASSETTE_ORIENTATION_LOCKED, false),
+    )
+
+    /** Persists the view mode right away (synchronously, so it survives an immediate process kill). */
+    fun saveViewMode(expanded: Boolean, orientationLocked: Boolean) {
+        val mode = ViewModeRestore.sanitize(expanded, orientationLocked)
+        if (prefs.getBoolean(KEY_CASSETTE_EXPANDED, false) == mode.cassetteExpanded &&
+            prefs.getBoolean(KEY_CASSETTE_ORIENTATION_LOCKED, false) == mode.orientationLocked
+        ) {
+            return
+        }
+        prefs.edit()
+            .putBoolean(KEY_CASSETTE_EXPANDED, mode.cassetteExpanded)
+            .putBoolean(KEY_CASSETTE_ORIENTATION_LOCKED, mode.orientationLocked)
+            .commit()
+    }
+
+    fun loadPlaybackSession(): SavedPlaybackSession? =
+        PlaybackSessionCodec.decode(prefs.getString(KEY_PLAYBACK_SESSION, null))
+
+    /** Saves the last queue / track / position. Pass null to forget the saved session. */
+    fun savePlaybackSession(session: SavedPlaybackSession?) {
+        val editor = prefs.edit()
+        if (session == null || session.queue.isEmpty()) {
+            editor.remove(KEY_PLAYBACK_SESSION)
+        } else {
+            editor.putString(KEY_PLAYBACK_SESSION, PlaybackSessionCodec.encode(session))
+        }
+        editor.apply()
+    }
+
+    /** Updates only the saved position (keeps the saved queue / track). */
+    fun savePlaybackPosition(positionMs: Long) {
+        val saved = loadPlaybackSession() ?: return
+        val pos = positionMs.coerceAtLeast(0L)
+        if (saved.positionMs == pos) return
+        prefs.edit().putString(KEY_PLAYBACK_SESSION, PlaybackSessionCodec.encode(saved.copy(positionMs = pos))).apply()
     }
 
     companion object {
@@ -74,5 +132,13 @@ class SettingsRepository(context: Context) {
         private const val KEY_SOUNDFONT_URI = "soundfont_uri"
         private const val KEY_SOUNDFONT_NAME = "soundfont_name"
         private const val KEY_CASSETTE_SHELL = "cassette_shell"
+        private const val KEY_NOTIFICATION_ARTWORK = "notification_artwork"
+        private const val KEY_LOCKSCREEN_CASSETTE = "lockscreen_cassette"
+        private const val KEY_HEADSET_AUTO_PLAY = "headset_auto_play"
+        private const val KEY_AMOLED_CASSETTE_BG = "amoled_cassette_bg"
+        private const val KEY_CASSETTE_EXPANDED = "view_cassette_expanded"
+        private const val KEY_CASSETTE_ORIENTATION_LOCKED = "view_cassette_orientation_locked"
+        private const val KEY_PLAYBACK_SESSION = "playback_session"
     }
 }
+

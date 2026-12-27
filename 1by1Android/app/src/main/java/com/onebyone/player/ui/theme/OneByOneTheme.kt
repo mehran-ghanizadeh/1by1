@@ -1,6 +1,7 @@
 package com.onebyone.player.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -175,7 +176,12 @@ fun OneByOneTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = typography,
-            content = content,
-        )
+        ) {
+            CompositionLocalProvider(
+                LocalTextStyle provides LocalTextStyle.current.copy(fontFamily = fontFamily),
+                content = content,
+            )
+        }
     }
 }
+

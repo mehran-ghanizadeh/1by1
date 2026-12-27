@@ -17,6 +17,16 @@ mod other;
 #[cfg(not(windows))]
 pub use other::*;
 
+
+/// Saved outer window rectangle in physical screen coordinates (Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedWindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 /// Progress state shown on the taskbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskbarState {
@@ -38,6 +48,17 @@ pub enum MediaCommand {
     Stop,
     Next,
     Previous,
+    ToggleShuffle,
+    CycleRepeat,
+}
+
+/// Repeat mode synced to the taskbar thumbnail toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaRepeatMode {
+    #[default]
+    None,
+    All,
+    One,
 }
 
 /// Playback status reported to SMTC and used to toggle the taskbar thumbnail Play/Pause icon.
@@ -55,6 +76,8 @@ pub struct MediaMetadata {
     pub title: String,
     pub subtitle: String,
     pub status: MediaPlaybackState,
+    pub shuffle: bool,
+    pub repeat: MediaRepeatMode,
 }
 
 static MEDIA_COMMANDS: Mutex<VecDeque<MediaCommand>> = Mutex::new(VecDeque::new());

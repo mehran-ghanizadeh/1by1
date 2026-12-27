@@ -14,6 +14,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,6 +36,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,7 +46,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import android.content.res.Configuration
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalConfiguration
+import com.onebyone.player.LockscreenCassetteActivity
+import com.onebyone.player.model.NotificationArtworkMode
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,6 +121,17 @@ import com.onebyone.player.ui.theme.LocalOneByOnePalette
  * framed browser list with compact rows, now-playing line, seek slider + time,
  * transport (prev play next stop repeat shuffle | eq, volume, volume slider), status bar.
  */
+/**
+ * Pure responsive layout helper for deciding whether Shuffle & Repeat fit on the
+ * bottom transport row or should relocate beside the mini cassette.
+ */
+object TransportLayout {
+    const val FULL_TRANSPORT_MIN_WIDTH_DP = 410f
+
+    fun shouldMoveShuffleRepeat(availableWidthDp: Float): Boolean =
+        availableWidthDp < FULL_TRANSPORT_MIN_WIDTH_DP
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MainScreen(
@@ -158,12 +176,22 @@ fun MainScreen(
     onSelectEnglishFont: (String) -> Unit,
     onSelectPersianFont: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
-    onPickSafFolder: () -> Unit,
-    onResetToMusicFolder: () -> Unit,
+    onOpenStorageRoot: () -> Unit,
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
     onSelectCassetteShell: (String) -> Unit = {},
+    onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
+    onToggleLockscreenCassette: (Boolean) -> Unit = {},
+    onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
+    onToggleHeadsetAutoPlay: (Boolean) -> Unit = {},
+    onExpandedCassetteChanged: (Boolean) -> Unit = {},
+    /** View mode restored from the previous launch (expanded cassette vs normal list). */
+    initialCassetteExpanded: Boolean = false,
+    /** Orientation lock restored from the previous launch (only applied when starting expanded). */
+    initialOrientationLocked: Boolean = false,
+    /** Called whenever the view mode or its orientation lock changes, so it can be persisted immediately. */
+    onViewModeChanged: (expanded: Boolean, orientationLocked: Boolean) -> Unit = { _, _ -> },
 ) {
     val palette = LocalOneByOnePalette.current
     val density = LocalDensity.current
@@ -177,9 +205,16 @@ fun MainScreen(
     var dockHeightPx by remember { mutableIntStateOf(0) }
     // Full-width animated cassette above the seek slider (toggled by tapping the cassette, Back or Esc).
     // rememberSaveable: survives any configuration change that does recreate the activity.
-    var cassetteExpanded by rememberSaveable { mutableStateOf(false) }
+    var cassetteExpanded by rememberSaveable { mutableStateOf(initialCassetteExpanded) }
+    LaunchedEffect(cassetteExpanded) {
+        onExpandedCassetteChanged(cassetteExpanded)
+    }
     // Orientation lock of the expanded cassette view (always cleared when leaving it).
-    var cassetteOrientationLocked by rememberSaveable { mutableStateOf(false) }
+    var cassetteOrientationLocked by rememberSaveable { mutableStateOf(initialCassetteExpanded && initialOrientationLocked) }
+    // Persist the view mode immediately on every change (and once on start, which is a no-op write).
+    LaunchedEffect(cassetteExpanded, cassetteOrientationLocked) {
+        onViewModeChanged(cassetteExpanded, cassetteExpanded && cassetteOrientationLocked)
+    }
     var escapeRequests by remember { mutableLongStateOf(0L) }
     val cassetteFocus = remember { FocusRequester() }
 
@@ -235,7 +270,7 @@ fun MainScreen(
 
     // ---------------- animated cassette state ----------------
     val cassetteTrack = playback.currentTrack
-    val cassetteRes = rememberCassetteResources(cassetteTrack?.id, settings.cassetteShell)
+    val cassetteRes = rememberCassetteResources(cassetteTrack, settings.cassetteShell)
     val cassetteStopped = cassetteTrack == null || (!playback.isPlaying && playback.positionMs == 0L)
     val cassetteMotion = when {
         playback.isPlaying -> CassetteMotion.Playing
@@ -279,10 +314,21 @@ fun MainScreen(
         }
     }
 
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val amoledFullscreen = cassetteExpanded && settings.amoledCassetteBg && !showSettingsSheet
+    val effectivePalette = if (amoledFullscreen) {
+        LockscreenCassetteActivity.amoledOverridePalette(palette)
+    } else {
+        palette
+    }
+    val rootBg = if (amoledFullscreen) Color.Black else effectivePalette.bg
+
+    CompositionLocalProvider(LocalOneByOnePalette provides effectivePalette) {
+    val palette = LocalOneByOnePalette.current
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.bg)
+            .background(rootBg)
             .onPreviewKeyEvent { event ->
                 if (event.key == Key.Escape) {
                     if (event.type == KeyEventType.KeyDown && !overlayOpen) escapeRequests++
@@ -297,40 +343,19 @@ fun MainScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(palette.bg)
+                .background(rootBg)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .displayCutoutPadding(),
         ) {
-            // ---------------- title strip (1by1Rust custom titlebar: 32 px, 16 px logo, 12 px title) ----------------
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(32.dp)
-                    .padding(start = 10.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.ic_app_logo),
-                    contentDescription = "1by1 Player",
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "1by1 Player",
-                    color = palette.fg,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(palette.subtle.copy(alpha = 0.45f)))
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 6.dp),
+                    .padding(
+                        horizontal = if (cassetteExpanded && isLandscape) 2.dp else 10.dp,
+                        vertical = if (cassetteExpanded && isLandscape) 2.dp else 6.dp,
+                    ),
             ) {
                 // ---------------- breadcrumb box + settings button ----------------
                 if (!cassetteExpanded) Row(
@@ -351,7 +376,7 @@ fun MainScreen(
                     ) {
                         if (breadcrumbs.isEmpty()) {
                             Text(
-                                text = "Select a folder",
+                                text = "Storage",
                                 color = palette.fg,
                                 fontSize = 12.5.sp,
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
@@ -374,16 +399,6 @@ fun MainScreen(
                             }
                         }
                     }
-                    // Android folder picker (SAF), styled like the breadcrumb-row buttons
-                    Box(
-                        modifier = Modifier
-                            .size(width = 28.dp, height = 28.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .flatClickable(onClick = onPickSafFolder),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        WinIcon(WinIcons.Folder, palette.fg, 17.dp, contentDescription = "Pick folder")
-                    }
                     Box(
                         modifier = Modifier
                             .size(28.dp)
@@ -398,7 +413,7 @@ fun MainScreen(
                     }
                 }
 
-                // Optional permission banner when direct storage access isn't granted
+                // Permission banner when all-files storage access isn't granted yet
                 if (!cassetteExpanded && !hasStoragePermission && !isSafMode) {
                     Row(
                         modifier = Modifier
@@ -411,15 +426,13 @@ fun MainScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "Grant audio access or pick a folder",
+                            text = "Grant storage access to browse all files",
                             color = palette.fg,
                             fontSize = 12.sp,
                             modifier = Modifier.weight(1f),
                         )
                         Spacer(Modifier.width(8.dp))
-                        WinTextButton("Allow", primary = true, onClick = onRequestStoragePermission)
-                        Spacer(Modifier.width(6.dp))
-                        WinTextButton("Pick Folder", primary = false, onClick = onPickSafFolder)
+                        WinTextButton("Grant Access", primary = true, onClick = onRequestStoragePermission)
                     }
                 }
 
@@ -437,9 +450,15 @@ fun MainScreen(
                             modifier = Modifier.align(Alignment.Center).padding(24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Text("No audio files in this folder", color = palette.fg.copy(alpha = 0.6f), fontSize = 12.5.sp)
-                            Spacer(Modifier.height(10.dp))
-                            WinTextButton("Pick Another Folder", primary = false, onClick = onPickSafFolder)
+                            Text(
+                                text = if (!hasStoragePermission) "Storage access is required" else "No storage volumes or audio files found",
+                                color = palette.fg.copy(alpha = 0.6f),
+                                fontSize = 12.5.sp,
+                            )
+                            if (!hasStoragePermission) {
+                                Spacer(Modifier.height(10.dp))
+                                WinTextButton("Grant Storage Access", primary = true, onClick = onRequestStoragePermission)
+                            }
                         }
                     } else {
                         val endPad = if (showFastScroller) 14.dp else 6.dp
@@ -462,7 +481,7 @@ fun MainScreen(
                             }
                             items(folders, key = { "folder:" + it.id }) { folder ->
                                 BrowserRow(
-                                    icon = WinIcons.Folder,
+                                    icon = if (folder.isStorageVolume) WinIcons.Drive else WinIcons.Folder,
                                     iconTint = palette.accent,
                                     name = folder.name,
                                     nameColor = palette.fg,
@@ -517,7 +536,7 @@ fun MainScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .padding(8.dp)
+                            .padding(if (isLandscape) 2.dp else 6.dp)
                             .flatClickable { cassetteExpanded = false },
                     ) {
                         if (res != null) {
@@ -526,6 +545,7 @@ fun MainScreen(
                                 progress = cassetteProgress,
                                 angleDeg = reelAngle,
                                 label = label,
+                                showShadow = !settings.amoledCassetteBg,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -551,178 +571,248 @@ fun MainScreen(
                     }
                 }
 
-                // ---------------- now playing + seek ----------------
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 3.dp, top = 8.dp),
-                ) {
-                    val activeTrack = playback.currentTrack
-                    val artistAlbum = activeTrack?.let { t ->
-                        val a = t.artist.trim()
-                        val al = t.album.trim()
-                        when {
-                            a.isNotEmpty() && al.isNotEmpty() -> a + " — " + al
-                            a.isNotEmpty() -> a
-                            al.isNotEmpty() -> al
-                            else -> ""
-                        }
-                    }.orEmpty()
-                    val hasArt = nowPlayingArtBitmap != null && activeTrack != null
-                    if (!cassetteExpanded) Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(if (activeTrack != null) Modifier.flatClickable { onRequestTrackDetails(activeTrack) } else Modifier),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (nowPlayingArtBitmap != null && activeTrack != null) {
-                            Image(
-                                bitmap = nowPlayingArtBitmap,
-                                contentDescription = "Album art",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .border(1.dp, palette.subtle, RoundedCornerShape(4.dp)),
-                            )
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = activeTrack?.displayName ?: "Ready",
-                                color = palette.fg,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (artistAlbum.isNotEmpty()) {
+                // ---------------- now playing + seek + responsive transport ----------------
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val compactTransport = TransportLayout.shouldMoveShuffleRepeat(maxWidth.value)
+                    val repeatOn = playback.repeatMode != RepeatMode.OFF
+                    val miniCassetteWidth = 40.dp * CassetteModel.ASPECT
+
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 3.dp, top = if (cassetteExpanded && isLandscape) 2.dp else 8.dp),
+                        ) {
+                            val activeTrack = playback.currentTrack
+                            val artistAlbum = activeTrack?.let { t ->
+                                val a = t.artist.trim()
+                                val al = t.album.trim()
+                                when {
+                                    a.isNotEmpty() && al.isNotEmpty() -> a + " — " + al
+                                    a.isNotEmpty() -> a
+                                    al.isNotEmpty() -> al
+                                    else -> ""
+                                }
+                            }.orEmpty()
+
+                            if (!cassetteExpanded) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .then(if (activeTrack != null) Modifier.flatClickable { onRequestTrackDetails(activeTrack) } else Modifier),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (nowPlayingArtBitmap != null && activeTrack != null) {
+                                            Image(
+                                                bitmap = nowPlayingArtBitmap,
+                                                contentDescription = "Album art",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .border(1.dp, palette.subtle, RoundedCornerShape(4.dp)),
+                                            )
+                                        }
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                text = activeTrack?.displayName ?: "Ready",
+                                                color = palette.fg,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (artistAlbum.isNotEmpty()) {
+                                                Text(
+                                                    text = artistAlbum,
+                                                    color = palette.fg.copy(alpha = 0.65f),
+                                                    fontSize = 11.5.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (compactTransport) {
+                                        WinIconButton(
+                                            if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                            "Repeat",
+                                            onCycleRepeat,
+                                            side = 32.dp,
+                                            iconSize = 16.dp,
+                                            tint = if (repeatOn) palette.accent else palette.fg,
+                                            underline = repeatOn,
+                                        )
+                                        WinIconButton(
+                                            WinIcons.Shuffle,
+                                            "Shuffle",
+                                            onToggleShuffle,
+                                            side = 32.dp,
+                                            iconSize = 16.dp,
+                                            tint = if (playback.shuffle) palette.accent else palette.fg,
+                                            underline = playback.shuffle,
+                                        )
+                                    }
+                                    val res = cassetteRes
+                                    if (res != null) {
+                                        CassetteImage(
+                                            res = res,
+                                            progress = cassetteProgress,
+                                            angleDeg = reelAngle,
+                                            modifier = Modifier
+                                                .size(width = miniCassetteWidth, height = 40.dp)
+                                                .flatClickable {
+                                                    cassetteExpanded = true
+                                                    contextTrack = null
+                                                    showEqSheet = false
+                                                    showSettingsSheet = false
+                                                },
+                                        )
+                                    }
+                                }
+                            } else if (compactTransport) {
+                                // Expanded cassette view on narrow screens: keep Shuffle & Repeat visible
+                                // in the exact same horizontal slot above the seek slider.
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Spacer(Modifier.weight(1f))
+                                    WinIconButton(
+                                        if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                        "Repeat",
+                                        onCycleRepeat,
+                                        side = 32.dp,
+                                        iconSize = 16.dp,
+                                        tint = if (repeatOn) palette.accent else palette.fg,
+                                        underline = repeatOn,
+                                    )
+                                    WinIconButton(
+                                        WinIcons.Shuffle,
+                                        "Shuffle",
+                                        onToggleShuffle,
+                                        side = 32.dp,
+                                        iconSize = 16.dp,
+                                        tint = if (playback.shuffle) palette.accent else palette.fg,
+                                        underline = playback.shuffle,
+                                    )
+                                    if (cassetteRes != null) {
+                                        Spacer(Modifier.width(miniCassetteWidth))
+                                    }
+                                }
+                            }
+
+                            val durationF = playback.durationMs.coerceAtLeast(1L).toFloat()
+                            val sliderPos = if (isSeeking) seekPreview else (playback.positionMs.toFloat() / durationF).coerceIn(0f, 1f)
+                            val shownMs = if (isSeeking) (seekPreview * durationF).toLong() else playback.positionMs
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OneByOneSlider(
+                                    value = sliderPos,
+                                    onValueChange = { frac ->
+                                        isSeeking = true
+                                        seekPreview = frac
+                                    },
+                                    onValueChangeFinished = {
+                                        if (isSeeking) {
+                                            isSeeking = false
+                                            onSeekTo((seekPreview * durationF).toLong())
+                                        }
+                                    },
+                                    activeColor = palette.accent,
+                                    inactiveColor = palette.subtle,
+                                    thumbColor = palette.accent,
+                                    modifier = Modifier.weight(1f),
+                                )
                                 Text(
-                                    text = artistAlbum,
-                                    color = palette.fg.copy(alpha = 0.65f),
-                                    fontSize = 11.5.sp,
+                                    text = Formatters.formatDuration(shownMs) + " / " + Formatters.formatDuration(playback.durationMs),
+                                    color = palette.fg.copy(alpha = 0.8f),
+                                    fontSize = 12.5.sp,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 8.dp),
                                 )
                             }
                         }
-                    if (!cassetteExpanded) {
-                        val res = cassetteRes
-                        if (res != null) {
-                            CassetteImage(
-                                res = res,
-                                progress = cassetteProgress,
-                                angleDeg = reelAngle,
-                                modifier = Modifier
-                                    .size(width = 40.dp * CassetteModel.ASPECT, height = 40.dp)
-                                    .flatClickable {
-                                        cassetteExpanded = true
-                                        contextTrack = null
-                                        showEqSheet = false
-                                        showSettingsSheet = false
-                                    },
-                            )
-                        }
-                    }
-                    }
 
-                    val durationF = playback.durationMs.coerceAtLeast(1L).toFloat()
-                    val sliderPos = if (isSeeking) seekPreview else (playback.positionMs.toFloat() / durationF).coerceIn(0f, 1f)
-                    val shownMs = if (isSeeking) (seekPreview * durationF).toLong() else playback.positionMs
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OneByOneSlider(
-                            value = sliderPos,
-                            onValueChange = { frac ->
-                                isSeeking = true
-                                seekPreview = frac
-                            },
-                            onValueChangeFinished = {
-                                if (isSeeking) {
-                                    isSeeking = false
-                                    onSeekTo((seekPreview * durationF).toLong())
+                        // ---------------- transport + volume ----------------
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                WinIconButton(WinIcons.Prev, "Previous", onPrevious, side = 34.dp, iconSize = 16.dp)
+                                WinIconButton(
+                                    if (playback.isPlaying) WinIcons.Pause else WinIcons.Play,
+                                    if (playback.isPlaying) "Pause" else "Play",
+                                    onTogglePlayPause,
+                                    side = 34.dp,
+                                    iconSize = 16.dp,
+                                )
+                                WinIconButton(WinIcons.Next, "Next", onNext, side = 34.dp, iconSize = 16.dp)
+                                WinIconButton(WinIcons.Stop, "Stop", onStop, side = 34.dp, iconSize = 16.dp)
+                                if (!compactTransport) {
+                                    WinIconButton(
+                                        if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                        "Repeat",
+                                        onCycleRepeat,
+                                        side = 34.dp,
+                                        iconSize = 16.dp,
+                                        tint = if (repeatOn) palette.accent else palette.fg,
+                                        underline = repeatOn,
+                                    )
+                                    WinIconButton(
+                                        WinIcons.Shuffle,
+                                        "Shuffle",
+                                        onToggleShuffle,
+                                        side = 34.dp,
+                                        iconSize = 16.dp,
+                                        tint = if (playback.shuffle) palette.accent else palette.fg,
+                                        underline = playback.shuffle,
+                                    )
                                 }
-                            },
-                            activeColor = palette.accent,
-                            inactiveColor = palette.subtle,
-                            thumbColor = palette.accent,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = Formatters.formatDuration(shownMs) + " / " + Formatters.formatDuration(playback.durationMs),
-                            color = palette.fg.copy(alpha = 0.8f),
-                            fontSize = 12.5.sp,
-                            maxLines = 1,
-                            modifier = Modifier.padding(start = 8.dp),
-                        )
-                    }
-                }
-
-                // ---------------- transport + volume ----------------
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp, bottom = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        WinIconButton(WinIcons.Prev, "Previous", onPrevious, side = 34.dp, iconSize = 16.dp)
-                        WinIconButton(
-                            if (playback.isPlaying) WinIcons.Pause else WinIcons.Play,
-                            if (playback.isPlaying) "Pause" else "Play",
-                            onTogglePlayPause,
-                            side = 34.dp,
-                            iconSize = 16.dp,
-                        )
-                        WinIconButton(WinIcons.Next, "Next", onNext, side = 34.dp, iconSize = 16.dp)
-                        WinIconButton(WinIcons.Stop, "Stop", onStop, side = 34.dp, iconSize = 16.dp)
-                        val repeatOn = playback.repeatMode != RepeatMode.OFF
-                        WinIconButton(
-                            if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
-                            "Repeat",
-                            onCycleRepeat,
-                            side = 34.dp,
-                            iconSize = 16.dp,
-                            tint = if (repeatOn) palette.accent else palette.fg,
-                            underline = repeatOn,
-                        )
-                        WinIconButton(
-                            WinIcons.Shuffle,
-                            "Shuffle",
-                            onToggleShuffle,
-                            side = 34.dp,
-                            iconSize = 16.dp,
-                            tint = if (playback.shuffle) palette.accent else palette.fg,
-                            underline = playback.shuffle,
-                        )
-                    }
-                    Row(modifier = Modifier.weight(1f, fill = false).padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End)) {
-                        WinIconButton(
-                            WinIcons.Eq,
-                            "Equalizer",
-                            { showEqSheet = !showEqSheet },
-                            side = 34.dp,
-                            iconSize = 17.dp,
-                        )
-                        val muted = playback.isMuted || playback.volume <= 0.001f
-                        WinIconButton(
-                            if (muted) WinIcons.VolumeMute else WinIcons.Volume,
-                            "Mute",
-                            onToggleMute,
-                            side = 34.dp,
-                            iconSize = 18.dp,
-                        )
-                        OneByOneSlider(
-                            value = if (playback.isMuted) 0f else playback.volume,
-                            onValueChange = onVolumeChange,
-                            activeColor = palette.accent,
-                            inactiveColor = palette.subtle,
-                            thumbColor = palette.accent,
-                            modifier = Modifier.widthIn(max = 84.dp).weight(1f, fill = false),
-                        )
+                            }
+                            Row(
+                                modifier = Modifier.weight(1f, fill = false).padding(start = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End),
+                            ) {
+                                WinIconButton(
+                                    WinIcons.Eq,
+                                    "Equalizer",
+                                    { showEqSheet = !showEqSheet },
+                                    side = 34.dp,
+                                    iconSize = 17.dp,
+                                )
+                                val muted = playback.isMuted || playback.volume <= 0.001f
+                                WinIconButton(
+                                    if (muted) WinIcons.VolumeMute else WinIcons.Volume,
+                                    "Mute",
+                                    onToggleMute,
+                                    side = 34.dp,
+                                    iconSize = 18.dp,
+                                )
+                                OneByOneSlider(
+                                    value = if (playback.isMuted) 0f else playback.volume,
+                                    onValueChange = onVolumeChange,
+                                    activeColor = palette.accent,
+                                    inactiveColor = palette.subtle,
+                                    thumbColor = palette.accent,
+                                    modifier = Modifier.widthIn(min = 68.dp, max = 104.dp).weight(1f, fill = false),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -799,12 +889,15 @@ fun MainScreen(
                 onSelectEnglishFont = onSelectEnglishFont,
                 onSelectPersianFont = onSelectPersianFont,
                 onUiScaleChange = onUiScaleChange,
-                onPickSafFolder = onPickSafFolder,
-                onResetToMusicFolder = onResetToMusicFolder,
+                onOpenStorageRoot = onOpenStorageRoot,
                 onRequestStoragePermission = onRequestStoragePermission,
                 onPickSoundFont = onPickSoundFont,
                 onResetSoundFont = onResetSoundFont,
                 onSelectCassetteShell = onSelectCassetteShell,
+                onSelectNotificationArtwork = onSelectNotificationArtwork,
+                onToggleLockscreenCassette = onToggleLockscreenCassette,
+                onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
+                onToggleHeadsetAutoPlay = onToggleHeadsetAutoPlay,
                 onDismiss = { showSettingsSheet = false },
             )
         }
@@ -885,7 +978,7 @@ fun MainScreen(
                         value = renameInput,
                         onValueChange = { renameInput = it },
                         singleLine = true,
-                        textStyle = TextStyle(color = palette.fg, fontSize = 13.sp),
+                        textStyle = LocalTextStyle.current.copy(color = palette.fg, fontSize = 13.sp),
                         cursorBrush = SolidColor(palette.accent),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -924,6 +1017,7 @@ fun MainScreen(
             TrackDetailsSheet(details = details, onDismiss = onDismissTrackDetails)
         }
     }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -945,8 +1039,8 @@ private fun BrowserRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(38.dp)
-            .clip(RoundedCornerShape(4.dp))
+            .height(29.dp)
+            .clip(RoundedCornerShape(3.dp))
             .background(if (selected) palette.accent.copy(alpha = 0.4f) else Color.Transparent)
             .combinedClickable(
                 interactionSource = source,
@@ -958,7 +1052,7 @@ private fun BrowserRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
-            WinIcon(icon, iconTint, 15.dp)
+            WinIcon(icon, iconTint, 14.dp)
         }
         Text(
             text = name,
@@ -1048,3 +1142,6 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is ContextWrapper -> baseContext.findHostActivity()
     else -> null
 }
+
+
+

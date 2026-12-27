@@ -4,6 +4,42 @@ use super::queue::RepeatMode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+
+/// Active window/view mode persisted across launches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WindowMode {
+    #[default]
+    Normal,
+    ExpandedCassette,
+    FloatingCassette,
+}
+
+impl WindowMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::ExpandedCassette => "ExpandedCassette",
+            Self::FloatingCassette => "FloatingCassette",
+        }
+    }
+
+    pub fn from_setting(name: &str) -> Self {
+        match name.trim() {
+            "ExpandedCassette" => Self::ExpandedCassette,
+            "FloatingCassette" => Self::FloatingCassette,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn sanitize_setting(name: &str) -> &'static str {
+        Self::from_setting(name).name()
+    }
+}
+
+fn default_window_mode() -> String {
+    WindowMode::Normal.name().into()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -46,6 +82,33 @@ pub struct Settings {
     /// (Slate, Charcoal, Ivory, Cobalt, Burgundy, Forest, Amber, Smoke).
     #[serde(default = "default_cassette_shell")]
     pub cassette_shell: String,
+    /// Active window/view mode: "Normal" | "ExpandedCassette" | "FloatingCassette".
+    #[serde(default = "default_window_mode")]
+    pub window_mode: String,
+    /// Saved normal window outer rectangle (physical screen px on Windows).
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    #[serde(default)]
+    pub window_width: Option<i32>,
+    #[serde(default)]
+    pub window_height: Option<i32>,
+    /// Saved floating cassette window outer rectangle (physical screen px on Windows).
+    #[serde(default)]
+    pub floating_x: Option<i32>,
+    #[serde(default)]
+    pub floating_y: Option<i32>,
+    #[serde(default)]
+    pub floating_width: Option<i32>,
+    #[serde(default)]
+    pub floating_height: Option<i32>,
+    /// Last loaded/playing audio file path (restored paused at last_position_ms on next launch).
+    #[serde(default)]
+    pub last_track: String,
+    /// Last playback position in milliseconds.
+    #[serde(default)]
+    pub last_position_ms: u64,
 }
 
 fn default_cassette_shell() -> String {
@@ -75,6 +138,17 @@ impl Default for Settings {
             taskbar_progress: true,
             always_on_top: false,
             cassette_shell: default_cassette_shell(),
+            window_mode: default_window_mode(),
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
+            floating_x: None,
+            floating_y: None,
+            floating_width: None,
+            floating_height: None,
+            last_track: String::new(),
+            last_position_ms: 0,
         }
     }
 }
@@ -85,6 +159,25 @@ impl Settings {
         std::array::from_fn(|i| crate::audio::eq::clamp_gain(self.eq_gains.get(i).copied().unwrap_or(0.0)))
     }
 
+
+
+    pub fn saved_window_rect(&self) -> Option<crate::platform::SavedWindowRect> {
+        Some(crate::platform::SavedWindowRect {
+            x: self.window_x?,
+            y: self.window_y?,
+            width: self.window_width.filter(|&w| w > 0)?,
+            height: self.window_height.filter(|&h| h > 0)?,
+        })
+    }
+
+    pub fn saved_floating_rect(&self) -> Option<crate::platform::SavedWindowRect> {
+        Some(crate::platform::SavedWindowRect {
+            x: self.floating_x?,
+            y: self.floating_y?,
+            width: self.floating_width.filter(|&w| w > 0)?,
+            height: self.floating_height.filter(|&h| h > 0)?,
+        })
+    }
 
     pub fn sanitized(mut self) -> Self {
         if !self.volume.is_finite() {
@@ -102,6 +195,19 @@ impl Settings {
         }
         self.theme = crate::ui::theme::sanitize_theme_name(&self.theme).to_string();
         self.cassette_shell = crate::ui::cassette::CassetteShellColor::sanitize_setting(&self.cassette_shell).to_string();
+        self.window_mode = WindowMode::sanitize_setting(&self.window_mode).to_string();
+        if self.window_width.is_some_and(|w| w <= 0) || self.window_height.is_some_and(|h| h <= 0) {
+            self.window_x = None;
+            self.window_y = None;
+            self.window_width = None;
+            self.window_height = None;
+        }
+        if self.floating_width.is_some_and(|w| w <= 0) || self.floating_height.is_some_and(|h| h <= 0) {
+            self.floating_x = None;
+            self.floating_y = None;
+            self.floating_width = None;
+            self.floating_height = None;
+        }
         // Older files stored shuffle as a fourth repeat mode.
         if self.repeat_mode == RepeatMode::LegacyShuffle {
             self.shuffle = true;
@@ -366,5 +472,52 @@ mod tests {
             assert_eq!(loaded, s);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_mode_rects_and_playback_state_roundtrip_and_backcompat() {
+        // Legacy JSON missing new fields deserializes cleanly with defaults.
+        let legacy: Settings = serde_json::from_str(r#"{"volume": 0.5, "shuffle": true}"#).unwrap();
+        let legacy = legacy.sanitized();
+        assert_eq!(legacy.window_mode, "Normal");
+        assert!(legacy.saved_window_rect().is_none());
+        assert!(legacy.saved_floating_rect().is_none());
+        assert_eq!(legacy.last_track, "");
+        assert_eq!(legacy.last_position_ms, 0);
+
+        // Full round-trip preserves normal rect, floating rect, view mode, and playback state.
+        let s = Settings {
+            window_mode: "FloatingCassette".into(),
+            window_x: Some(120),
+            window_y: Some(80),
+            window_width: Some(500),
+            window_height: Some(640),
+            floating_x: Some(900),
+            floating_y: Some(200),
+            floating_width: Some(420),
+            floating_height: Some(290),
+            last_track: r"D:Musicsong.mp3".into(),
+            last_position_ms: 42_500,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str::<Settings>(&json).unwrap().sanitized();
+        assert_eq!(back.window_mode, "FloatingCassette");
+        assert_eq!(back.saved_window_rect(), Some(crate::platform::SavedWindowRect { x: 120, y: 80, width: 500, height: 640 }));
+        assert_eq!(back.saved_floating_rect(), Some(crate::platform::SavedWindowRect { x: 900, y: 200, width: 420, height: 290 }));
+        assert_eq!(back.last_track, r"D:Musicsong.mp3");
+        assert_eq!(back.last_position_ms, 42_500);
+
+        // Invalid dimensions and unknown window mode sanitize safely.
+        let bad = Settings {
+            window_mode: "UnknownMode".into(),
+            window_x: Some(10),
+            window_y: Some(10),
+            window_width: Some(-50),
+            window_height: Some(300),
+            ..Settings::default()
+        }.sanitized();
+        assert_eq!(bad.window_mode, "Normal");
+        assert!(bad.saved_window_rect().is_none());
     }
 }

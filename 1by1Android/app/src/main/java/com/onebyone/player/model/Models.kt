@@ -2,6 +2,16 @@ package com.onebyone.player.model
 
 import java.util.Locale
 
+enum class NotificationArtworkMode {
+    CASSETTE,
+    ALBUM_ART;
+
+    companion object {
+        fun fromStored(value: String?): NotificationArtworkMode =
+            entries.firstOrNull { it.name.equals(value?.trim(), ignoreCase = true) } ?: CASSETTE
+    }
+}
+
 enum class RepeatMode {
     OFF,
     ALL,
@@ -24,6 +34,7 @@ data class FolderItem(
     val name: String,
     val pathOrUri: String,
     val isSaf: Boolean = false,
+    val isStorageVolume: Boolean = false,
 )
 
 data class TrackItem(
@@ -112,6 +123,18 @@ data class PlayerSettings(
     val soundFontName: String = "",
     /** Settings -> Display -> Cassette shell: "Random" (default) or a fixed shell colour name. */
     val cassetteShell: String = "Random",
+    /** Settings -> Display -> Notification artwork: CASSETTE (default) or ALBUM_ART. */
+    val notificationArtwork: NotificationArtworkMode = NotificationArtworkMode.CASSETTE,
+    /** Settings -> Display -> Lockscreen cassette: show animated cassette over lockscreen while playing. */
+    val lockscreenCassette: Boolean = true,
+    /** Settings -> Audio -> Headset & Bluetooth: play on connect, pause on disconnect. */
+    val headsetAutoPlay: Boolean = true,
+    /** Settings -> Display -> AMOLED black background: pure #000000 in fullscreen cassette view. */
+    val amoledCassetteBg: Boolean = false,
+    /** Last view mode: true = expanded cassette, false = normal list. */
+    val cassetteExpanded: Boolean = false,
+    /** Orientation lock of the expanded cassette view (only meaningful while expanded). */
+    val cassetteOrientationLocked: Boolean = false,
 )
 
 data class PlaybackUiState(
@@ -359,3 +382,6 @@ object Formatters {
         return result
     }
 }
+
+
+

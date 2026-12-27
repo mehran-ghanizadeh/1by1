@@ -2,6 +2,7 @@ package com.onebyone.player.audio
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -12,10 +13,16 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.onebyone.player.OneByOneApplication
 import com.onebyone.player.data.AudioTagReader
+import com.onebyone.player.data.PlaybackSessionCodec
+import com.onebyone.player.data.SavedPlaybackSession
 import com.onebyone.player.model.PlaybackUiState
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.RepeatMode
 import com.onebyone.player.model.TrackItem
+import com.onebyone.player.ui.cassette.CassetteModel
+import com.onebyone.player.ui.cassette.CassetteNotificationArt
+import com.onebyone.player.ui.cassette.NotificationArtworkSelector
+import com.onebyone.player.ui.theme.OneByOneThemes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,14 +58,33 @@ class PlayerController(
 
     private var pendingAction: ((MediaController) -> Unit)? = null
 
+    /** True once the UI asked to start something (tap, "Open with", Android Auto...), so a saved session never overrides it. */
+    private var playbackRequestedByUi = false
+    private var lastSavedPositionMs = -1L
+
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
             if (isPlaying) startPositionTicker() else stopPositionTicker()
+            // Pause / end of playback: remember where we are.
+            if (!isPlaying) persistPlaybackSession()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) persistPlaybackSession()
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) persistPlaybackSession()
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             syncCurrentTrackFromPlayer()
+            persistPlaybackSession()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -69,7 +95,7 @@ class PlayerController(
         }
     }
 
-    fun initialize(initialSettings: PlayerSettings) {
+    fun initialize(initialSettings: PlayerSettings, applyPlaybackSettings: Boolean = true) {
         lastNonZeroVolume = if (initialSettings.volume > 0.01f) initialSettings.volume else 1.0f
         _state.update {
             it.copy(
@@ -95,9 +121,11 @@ class PlayerController(
                     val mc = future.get()
                     controller = mc
                     mc.addListener(listener)
-                    applyRepeatAndShuffle(mc, initialSettings.repeatMode, initialSettings.shuffle)
-                    mc.volume = initialSettings.volume
-                    mc.setPlaybackParameters(PlaybackParameters(initialSettings.speed, initialSettings.pitch))
+                    if (applyPlaybackSettings) {
+                        applyRepeatAndShuffle(mc, initialSettings.repeatMode, initialSettings.shuffle)
+                        mc.volume = initialSettings.volume
+                        mc.setPlaybackParameters(PlaybackParameters(initialSettings.speed, initialSettings.pitch))
+                    }
                     pendingAction?.invoke(mc)
                     pendingAction = null
                     syncCurrentTrackFromPlayer()
@@ -110,6 +138,7 @@ class PlayerController(
 
     fun playTracks(tracks: List<TrackItem>, startIndex: Int) {
         if (tracks.isEmpty()) return
+        playbackRequestedByUi = true
         val safeIdx = startIndex.coerceIn(0, tracks.lastIndex)
         queue = tracks
         val mediaItems = tracks.map { it.toMediaItem() }
@@ -126,6 +155,7 @@ class PlayerController(
     }
 
     fun playNextInQueue(track: TrackItem) {
+        playbackRequestedByUi = true
         withController { mc ->
             if (mc.mediaItemCount == 0) {
                 playTracks(listOf(track), 0)
@@ -161,6 +191,7 @@ class PlayerController(
             mc.stop()
             mc.seekTo(0L)
             _state.update { it.copy(isPlaying = false, positionMs = 0L) }
+            persistPlaybackSession()
         }
     }
 
@@ -281,7 +312,7 @@ class PlayerController(
                     durationMs = if (it.durationMs > 0L) it.durationMs else updated.durationMs,
                 )
             }
-            pushMetadataToMediaController(updated, _state.value.currentArtwork)
+            refreshNotificationArtwork()
         }
     }
 
@@ -335,8 +366,10 @@ class PlayerController(
                             durationMs = 0L,
                         )
                     }
+                    app.settingsRepository.savePlaybackSession(null)
                 } else {
                     syncCurrentTrackFromPlayer()
+                    persistPlaybackSession()
                 }
             }
         } else if (_state.value.currentTrack?.id == trackId) {
@@ -346,7 +379,82 @@ class PlayerController(
         }
     }
 
+    /**
+     * Cold start: if the player (service) is empty, reload the queue / track saved last time and stay
+     * paused at the saved position. If playback is still active in the service, it is left untouched.
+     */
+    fun restoreSavedSessionIfIdle() {
+        val saved = app.settingsRepository.loadPlaybackSession() ?: return
+        if (saved.queue.isEmpty()) return
+        withController { mc ->
+            if (!PlaybackSessionCodec.shouldRestore(mc.mediaItemCount, playbackRequestedByUi, saved)) {
+                syncCurrentTrackFromPlayer()
+                return@withController
+            }
+            val index = saved.index.coerceIn(0, saved.queue.lastIndex)
+            val track = saved.queue[index]
+            val position = PlaybackSessionCodec.restorePosition(saved.positionMs, track.durationMs)
+            queue = saved.queue
+            mc.playWhenReady = false
+            mc.setMediaItems(saved.queue.map { it.toMediaItem() }, index, position)
+            mc.prepare()
+            mc.pause()
+            _state.update {
+                it.copy(
+                    currentTrack = track,
+                    currentIndex = index,
+                    isPlaying = false,
+                    positionMs = position,
+                    durationMs = track.durationMs.coerceAtLeast(0L),
+                )
+            }
+            lastArtworkTrackId = track.id
+            loadArtworkForCurrentTrack(track)
+        }
+    }
+
+    /** Saves the current queue, track and position for the next launch. */
+    fun persistPlaybackSession() {
+        val mc = controller ?: return
+        val count = mc.mediaItemCount
+        if (count == 0) return
+        val tracks = currentQueueFromPlayer(mc, count) ?: return
+        val index = mc.currentMediaItemIndex.coerceIn(0, tracks.lastIndex)
+        val pos = mc.currentPosition.coerceAtLeast(0L)
+        lastSavedPositionMs = pos
+        app.settingsRepository.savePlaybackSession(SavedPlaybackSession(tracks, index, pos))
+    }
+
+    /** Saves only the position (cheap, used periodically and when going to the background). */
+    fun persistPlaybackPosition() {
+        val mc = controller ?: return
+        if (mc.mediaItemCount == 0) return
+        val pos = mc.currentPosition.coerceAtLeast(0L)
+        if (pos == lastSavedPositionMs) return
+        lastSavedPositionMs = pos
+        app.settingsRepository.savePlaybackPosition(pos)
+    }
+
+    private fun currentQueueFromPlayer(mc: MediaController, count: Int): List<TrackItem>? {
+        if (queue.size == count) {
+            var same = true
+            for (i in 0 until count) {
+                if (queue[i].id != mc.getMediaItemAt(i).mediaId) { same = false; break }
+            }
+            if (same) return queue
+        }
+        val rebuilt = ArrayList<TrackItem>(count)
+        for (i in 0 until count) {
+            val item = mc.getMediaItemAt(i)
+            val known = queue.firstOrNull { it.id == item.mediaId }
+            rebuilt.add(known ?: trackFromMediaItem(item, 0L) ?: return null)
+        }
+        queue = rebuilt
+        return rebuilt
+    }
+
     fun release() {
+        persistPlaybackSession()
         stopPositionTicker()
         artworkJob?.cancel()
         controller?.removeListener(listener)
@@ -365,10 +473,27 @@ class PlayerController(
         mc.shuffleModeEnabled = shuffle
     }
 
+    /** Re-renders/swaps the MediaSession notification artwork for the active track (e.g. after a Display setting change). */
+    fun refreshNotificationArtwork() {
+        val track = _state.value.currentTrack ?: return
+        val embedded = _state.value.currentArtwork
+        val pos = _state.value.positionMs
+        val dur = _state.value.durationMs
+        artworkJob?.cancel()
+        artworkJob = scope.launch {
+            val notifArt = buildNotificationArtworkBytes(track, embedded, pos, dur)
+            if (_state.value.currentTrack?.id == track.id) {
+                pushMetadataToMediaController(track, notifArt)
+            }
+        }
+    }
+
     private fun syncCurrentTrackFromPlayer() {
         val mc = controller ?: return
         val idx = mc.currentMediaItemIndex
-        val track = queue.getOrNull(idx) ?: _state.value.currentTrack
+        val track = queue.getOrNull(idx)
+            ?: trackFromMediaItem(mc.currentMediaItem, mc.duration)
+            ?: _state.value.currentTrack
         val dur = mc.duration.takeIf { it > 0L } ?: track?.durationMs ?: 0L
         val pos = mc.currentPosition.coerceAtLeast(0L)
         _state.update {
@@ -387,16 +512,75 @@ class PlayerController(
         if (mc.isPlaying) startPositionTicker()
     }
 
+    private fun trackFromMediaItem(item: MediaItem?, playerDurationMs: Long): TrackItem? {
+        if (item == null) return null
+        val uriStr = item.localConfiguration?.uri?.toString() ?: return null
+        val id = item.mediaId.ifBlank { uriStr }
+        val meta = item.mediaMetadata
+        val title = meta.title?.toString()?.takeIf { it.isNotBlank() }
+            ?: Uri.parse(uriStr).lastPathSegment
+            ?: "Track"
+        val filePath = if (uriStr.startsWith("file://")) Uri.parse(uriStr).path else null
+        return TrackItem(
+            id = id,
+            uri = uriStr,
+            displayName = title,
+            extension = com.onebyone.player.model.Formatters.fileExtension(title),
+            durationMs = playerDurationMs.coerceAtLeast(0L),
+            filePath = filePath,
+            artist = meta.artist?.toString().orEmpty(),
+            album = meta.albumTitle?.toString().orEmpty(),
+        )
+    }
+
     private fun loadArtworkForCurrentTrack(track: TrackItem) {
         artworkJob?.cancel()
         artworkJob = scope.launch {
-            val art = withContext(Dispatchers.IO) {
+            val embedded = withContext(Dispatchers.IO) {
                 AudioTagReader.readArtworkBytes(context, track)
             }
+            if (_state.value.currentTrack?.id != track.id) return@launch
+            _state.update { it.copy(currentArtwork = embedded) }
+            val notifArt = buildNotificationArtworkBytes(
+                track = track,
+                embeddedCover = embedded,
+                positionMs = _state.value.positionMs,
+                durationMs = _state.value.durationMs,
+            )
             if (_state.value.currentTrack?.id == track.id) {
-                _state.update { it.copy(currentArtwork = art) }
-                pushMetadataToMediaController(track, art)
+                pushMetadataToMediaController(track, notifArt)
             }
+        }
+    }
+
+    private suspend fun buildNotificationArtworkBytes(
+        track: TrackItem,
+        embeddedCover: ByteArray?,
+        positionMs: Long,
+        durationMs: Long,
+    ): ByteArray? = withContext(Dispatchers.Default) {
+        val settings = app.settingsFlow.value
+        val (hue, shellColor) = app.resolveCassetteStyle(track, settings.cassetteShell)
+        val systemDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val palette = OneByOneThemes.resolve(settings.themeName, systemDark)
+        val bgArgb = 0xFF000000.toInt() or palette.bgHex
+        val progress = CassetteModel.progress(positionMs, durationMs, null, stopped = false)
+        NotificationArtworkSelector.selectArtworkBytes(
+            mode = settings.notificationArtwork,
+            embeddedCover = embeddedCover,
+        ) {
+            val details = runCatching { AudioTagReader.readFullDetails(context, track) }.getOrNull()
+            CassetteNotificationArt.renderCassetteArtworkBytes(
+                context = context,
+                track = track,
+                embeddedCover = embeddedCover,
+                hue = hue,
+                shellColor = shellColor,
+                progress = progress,
+                bgColorArgb = bgArgb,
+                titleOverride = details?.title,
+                artistOverride = details?.artist,
+            )
         }
     }
 
@@ -417,6 +601,7 @@ class PlayerController(
     private fun startPositionTicker() {
         if (positionJob?.isActive == true) return
         positionJob = scope.launch {
+            var ticks = 0
             while (isActive) {
                 val mc = controller
                 if (mc != null && mc.isPlaying) {
@@ -429,6 +614,9 @@ class PlayerController(
                     }
                 }
                 delay(250L)
+                ticks++
+                // Every ~5 s remember the position, so a sudden process kill loses only a few seconds.
+                if (ticks % 20 == 0) persistPlaybackPosition()
             }
         }
     }
@@ -443,7 +631,9 @@ class PlayerController(
         if (mc != null) {
             block(mc)
         } else {
-            pendingAction = block
+            // Queue requests made before the controller connects (previously only the last one survived).
+            val previous = pendingAction
+            pendingAction = if (previous == null) block else { c -> previous(c); block(c) }
         }
     }
 
@@ -466,3 +656,4 @@ class PlayerController(
             .build()
     }
 }
+

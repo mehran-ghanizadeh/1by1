@@ -117,6 +117,11 @@ pub struct PlayerState {
     pub always_on_top: bool,
     /// Cassette plastic-shell colour setting ("Random" or a fixed colour name).
     pub cassette_shell: String,
+    pub window_mode: super::settings::WindowMode,
+    pub window_rect: Option<crate::platform::SavedWindowRect>,
+    pub floating_rect: Option<crate::platform::SavedWindowRect>,
+    pub last_track: String,
+    pub last_position_ms: u64,
     /// Active background vocal/instrumental stem separation job, if any.
     pub separation_job: Option<crate::audio::separation::SeparationJob>,
     rng: Rng,
@@ -160,6 +165,11 @@ impl PlayerState {
             taskbar_progress: settings.taskbar_progress,
             always_on_top: settings.always_on_top,
             cassette_shell: settings.cassette_shell.clone(),
+            window_mode: super::settings::WindowMode::from_setting(&settings.window_mode),
+            window_rect: settings.saved_window_rect(),
+            floating_rect: settings.saved_floating_rect(),
+            last_track: settings.last_track.clone(),
+            last_position_ms: settings.last_position_ms,
             separation_job: None,
             notice: None,
             rng: Rng::from_time(),
@@ -177,7 +187,7 @@ impl PlayerState {
     /// Applies a CLI LaunchTarget after initial startup.
     pub fn apply_launch_target(&mut self, target: LaunchTarget) {
         match target {
-            LaunchTarget::Default => {}
+            LaunchTarget::Default => { self.restore_last_track(); }
             LaunchTarget::OpenDir(dir) => {
                 self.navigate_to(Some(dir));
             }
@@ -367,11 +377,13 @@ impl PlayerState {
             MediaCommand::Stop => self.stop(),
             MediaCommand::Next => self.next(),
             MediaCommand::Previous => self.prev(),
+            MediaCommand::ToggleShuffle => self.toggle_shuffle(),
+            MediaCommand::CycleRepeat => self.cycle_repeat(),
         }
     }
 
     pub fn media_metadata(&self) -> crate::platform::MediaMetadata {
-        use crate::platform::{MediaMetadata, MediaPlaybackState};
+        use crate::platform::{MediaMetadata, MediaPlaybackState, MediaRepeatMode};
         let status = match self.status() {
             PlaybackStatus::Playing => MediaPlaybackState::Playing,
             PlaybackStatus::Paused => MediaPlaybackState::Paused,
@@ -389,7 +401,12 @@ impl PlayerState {
             }
             _ => (String::new(), String::new()),
         };
-        MediaMetadata { title, subtitle, status }
+        let repeat = match self.repeat_mode {
+            RepeatMode::RepeatAll => MediaRepeatMode::All,
+            RepeatMode::RepeatOne => MediaRepeatMode::One,
+            RepeatMode::None | RepeatMode::LegacyShuffle => MediaRepeatMode::None,
+        };
+        MediaMetadata { title, subtitle, status, shuffle: self.shuffle, repeat }
     }
 
     pub fn set_taskbar_progress(&mut self, enabled: bool) {
@@ -942,6 +959,89 @@ impl PlayerState {
         self.persist();
     }
 
+
+    /// Updates the persisted window/view mode and saves immediately.
+    pub fn set_window_mode(&mut self, mode: super::settings::WindowMode) {
+        if self.window_mode != mode {
+            self.window_mode = mode;
+            self.persist();
+        }
+    }
+
+    /// Updates saved window/floating rects and playback track/position, persisting only when changed.
+    pub fn sync_persisted_session(
+        &mut self,
+        normal_rect: Option<crate::platform::SavedWindowRect>,
+        floating_rect: Option<crate::platform::SavedWindowRect>,
+    ) {
+        let mut changed = false;
+        if let Some(r) = normal_rect {
+            if self.window_rect != Some(r) {
+                self.window_rect = Some(r);
+                changed = true;
+            }
+        }
+        if let Some(r) = floating_rect {
+            if self.floating_rect != Some(r) {
+                self.floating_rect = Some(r);
+                changed = true;
+            }
+        }
+        let track = self
+            .now_playing
+            .as_ref()
+            .filter(|_| self.status() != PlaybackStatus::Stopped)
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pos_ms = if track.is_empty() { 0 } else { self.position().as_millis() as u64 };
+        if self.last_track != track || self.last_position_ms.abs_diff(pos_ms) >= 1000 || (pos_ms == 0 && self.last_position_ms != 0) {
+            self.last_track = track;
+            self.last_position_ms = pos_ms;
+            changed = true;
+        }
+        if changed {
+            self.persist();
+        }
+    }
+
+    /// Restores the last playing/paused track (paused at its saved position, with zero audio blip).
+    fn restore_last_track(&mut self) {
+        let track_str = self.last_track.trim().to_string();
+        if track_str.is_empty() {
+            return;
+        }
+        let track_path = PathBuf::from(&track_str);
+        if !track_path.is_file() {
+            return;
+        }
+        // Ensure we are in the track's folder if not already.
+        if let Some(parent) = track_path.parent() {
+            let need_nav = self.current_path.as_deref() != Some(parent);
+            if need_nav && parent.is_dir() {
+                self.navigate_to(Some(parent.to_path_buf()));
+            }
+        }
+        let Some(idx) = self.entries.iter().position(|e| paths_match(&e.path, &track_path)) else {
+            return;
+        };
+        let entry = self.entries[idx].clone();
+        if !entry.is_audio() {
+            return;
+        }
+        self.selected = Some(idx);
+        let target_pos_ms = self.last_position_ms;
+        // Mute briefly while loading so there is zero audio blip before pausing.
+        self.engine.set_volume(0.0);
+        self.start_playback(&entry);
+        if self.now_playing.is_some() {
+            self.engine.pause();
+            if target_pos_ms > 0 {
+                let _ = self.engine.seek(Duration::from_millis(target_pos_ms));
+            }
+        }
+        self.apply_volume();
+    }
+
     // ---------- persistence ----------
 
     pub fn settings(&self) -> Settings {
@@ -970,6 +1070,17 @@ impl PlayerState {
             taskbar_progress: self.taskbar_progress,
             always_on_top: self.always_on_top,
             cassette_shell: self.cassette_shell.clone(),
+            window_mode: self.window_mode.name().into(),
+            window_x: self.window_rect.map(|r| r.x),
+            window_y: self.window_rect.map(|r| r.y),
+            window_width: self.window_rect.map(|r| r.width),
+            window_height: self.window_rect.map(|r| r.height),
+            floating_x: self.floating_rect.map(|r| r.x),
+            floating_y: self.floating_rect.map(|r| r.y),
+            floating_width: self.floating_rect.map(|r| r.width),
+            floating_height: self.floating_rect.map(|r| r.height),
+            last_track: self.last_track.clone(),
+            last_position_ms: self.last_position_ms,
         }
     }
 

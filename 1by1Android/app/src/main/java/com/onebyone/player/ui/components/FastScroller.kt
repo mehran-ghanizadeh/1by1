@@ -43,7 +43,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Pure helper functions for Fast Scroller bubble labels (supports English & Persian/Arabic letters).
+ * Pure helper functions for Fast Scroller bubble labels and track-to-thumb alignment math.
  */
 object FastScrollerHelpers {
     const val MIN_ITEMS_TO_SHOW = 20
@@ -76,6 +76,48 @@ object FastScrollerHelpers {
         val letter = leadingLabel(track.displayName)
         return "$letter · ${trackIdx + 1}"
     }
+
+    /**
+     * Computes vertical pixel offset for the draggable handle within the track rail so that:
+     * - fraction == 0f -> 0 (handle top aligns with rail top)
+     * - fraction == 1f -> trackHeightPx - thumbHeightPx (handle bottom aligns with rail bottom)
+     */
+    fun computeThumbOffsetPx(
+        fraction: Float,
+        trackHeightPx: Int,
+        thumbHeightPx: Float,
+    ): Int {
+        val maxOffset = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
+        return (fraction.coerceIn(0f, 1f) * maxOffset).roundToInt()
+    }
+
+    /**
+     * Converts a pointer Y coordinate inside the track into a normalized [0f..1f] scroll fraction.
+     */
+    fun computeFractionFromTouchY(
+        touchYPx: Float,
+        trackHeightPx: Int,
+        thumbHeightPx: Float,
+    ): Float {
+        val usable = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+        return ((touchYPx - thumbHeightPx / 2f) / usable).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Computes normalized [0f..1f] list scroll fraction. Snaps to 1f when the list cannot scroll
+     * forward any further so the handle reaches the bottom edge of the rail cleanly.
+     */
+    fun computeListFraction(
+        firstVisibleIndex: Int,
+        visibleCount: Int,
+        totalItems: Int,
+        canScrollForward: Boolean,
+    ): Float {
+        if (totalItems <= 1) return 0f
+        if (!canScrollForward && firstVisibleIndex > 0) return 1f
+        val maxFirst = (totalItems - visibleCount.coerceAtLeast(1)).coerceAtLeast(1)
+        return (firstVisibleIndex.toFloat() / maxFirst.toFloat()).coerceIn(0f, 1f)
+    }
 }
 
 @Composable
@@ -103,22 +145,24 @@ fun TrackListFastScroller(
     val listFraction by remember(listState, totalItems) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
-            val visibleCount = layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-            val maxFirst = (totalItems - visibleCount).coerceAtLeast(1)
-            (listState.firstVisibleItemIndex.toFloat() / maxFirst.toFloat()).coerceIn(0f, 1f)
+            FastScrollerHelpers.computeListFraction(
+                firstVisibleIndex = listState.firstVisibleItemIndex,
+                visibleCount = layoutInfo.visibleItemsInfo.size,
+                totalItems = totalItems,
+                canScrollForward = listState.canScrollForward,
+            )
         }
     }
 
     val activeFraction = if (isDragging) dragFraction else listFraction
-    val usableHeight = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
-    val thumbOffsetY = (activeFraction * usableHeight).roundToInt()
+    val thumbOffsetY = FastScrollerHelpers.computeThumbOffsetPx(activeFraction, trackHeightPx, thumbHeightPx)
 
     val currentTargetIndex = remember(activeFraction, totalItems) {
         (activeFraction * (totalItems - 1)).roundToInt().coerceIn(0, (totalItems - 1).coerceAtLeast(0))
     }
 
     fun jumpToFraction(yPx: Float) {
-        val frac = ((yPx - thumbHeightPx / 2f) / usableHeight).coerceIn(0f, 1f)
+        val frac = FastScrollerHelpers.computeFractionFromTouchY(yPx, trackHeightPx, thumbHeightPx)
         dragFraction = frac
         val target = (frac * (totalItems - 1)).roundToInt().coerceIn(0, (totalItems - 1).coerceAtLeast(0))
         scope.launch {
@@ -127,9 +171,7 @@ fun TrackListFastScroller(
     }
 
     Box(
-        modifier = modifier
-            .fillMaxHeight()
-            .onSizeChanged { trackHeightPx = it.height },
+        modifier = modifier.fillMaxHeight(),
     ) {
         // Floating pill bubble next to thumb while dragging
         AnimatedVisibility(
@@ -138,13 +180,13 @@ fun TrackListFastScroller(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .offset { IntOffset(x = with(density) { (-34).dp.roundToPx() }, y = thumbOffsetY) },
+                .offset { IntOffset(x = with(density) { (-30).dp.roundToPx() }, y = thumbOffsetY) },
         ) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(6.dp))
                     .background(palette.bg)
-                    .border(1.dp, palette.accent, RoundedCornerShape(14.dp))
+                    .border(1.dp, palette.accent, RoundedCornerShape(6.dp))
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -158,12 +200,13 @@ fun TrackListFastScroller(
             }
         }
 
-        // Right-edge touch zone + visible thumb
+        // Right-edge touch zone + aligned rail and draggable handle
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .fillMaxHeight()
                 .width(24.dp)
+                .onSizeChanged { trackHeightPx = it.height }
                 .pointerInput(totalItems, trackHeightPx) {
                     detectTapGestures(
                         onPress = { offset ->
@@ -189,28 +232,35 @@ fun TrackListFastScroller(
                     )
                 },
         ) {
-            // Subtle vertical rail
+            // Shared centered track container so rail and handle share the exact same horizontal center
             Box(
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 5.dp)
+                    .align(Alignment.TopEnd)
+                    .padding(end = 4.dp)
                     .fillMaxHeight()
-                    .width(10.dp)
-                    .clip(RoundedCornerShape(1.dp))
-                    .background(palette.border.copy(alpha = 0.45f)),
-            )
-
-            // Draggable thumb
-            if (trackHeightPx > 0) {
+                    .width(8.dp),
+            ) {
+                // Vertical rail centered inside the 8.dp track container
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset { IntOffset(x = 0, y = thumbOffsetY) }
-                        .padding(end = 3.dp)
-                        .size(width = if (isDragging) 7.dp else 5.dp, height = thumbHeightDp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(if (isDragging) palette.accent else palette.muted.copy(alpha = 0.55f)),
+                        .align(Alignment.Center)
+                        .fillMaxHeight()
+                        .width(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(palette.border.copy(alpha = 0.45f)),
                 )
+
+                // Draggable handle centered directly on top of the rail
+                if (trackHeightPx > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .offset { IntOffset(x = 0, y = thumbOffsetY) }
+                            .size(width = if (isDragging) 8.dp else 6.dp, height = thumbHeightDp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (isDragging) palette.accent else palette.muted.copy(alpha = 0.65f)),
+                    )
+                }
             }
         }
     }

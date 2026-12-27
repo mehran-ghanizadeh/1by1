@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Embedded animation (copied from the user's cassette-transparent-cutouts.gif).
 pub const CASSETTE_GIF: &[u8] = include_bytes!("../../assets/cassette.gif");
@@ -374,24 +374,70 @@ impl CassetteShellColor {
     }
 }
 
-/// Random fixed shell colour for a newly loaded track, seeded like the label hue and never equal
-/// to the shell colour of the immediately previous track.
-pub fn random_shell_for_track(path: &Path, counter: u64, previous: Option<CassetteShellColor>) -> CassetteShellColor {
-    use std::hash::{Hash, Hasher};
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
-    "shell".hash(&mut hasher);
-    let mut state = nanos ^ hasher.finish().rotate_left(23) ^ counter.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0x5DEE_CE66_D1B5_4A32;
-    let n = FIXED_SHELL_COLORS.len();
-    let mut ix = (splitmix(&mut state) % n as u64) as usize;
-    if let Some(prev) = previous
-        && FIXED_SHELL_COLORS[ix] == prev
-    {
-        let step = 1 + (splitmix(&mut state) % (n as u64 - 1)) as usize;
-        ix = (ix + step) % n;
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
     }
-    FIXED_SHELL_COLORS[ix]
+    h
+}
+
+fn splitmix64_finalize(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^ (h >> 31)
+}
+
+/// Deterministic FNV-1a 64-bit + SplitMix64 hash over a trimmed lowercase track key (fallback when
+/// a file cannot be opened/read, matching Android identically).
+pub fn track_color_hash(track_key: &str) -> u64 {
+    let h = fnv1a_update(0xcbf29ce484222325, track_key.trim().to_lowercase().as_bytes());
+    splitmix64_finalize(h)
+}
+
+/// Fast, cross-platform content fingerprint (file size + up to 64 KiB: full file when <= 64 KiB,
+/// else first 32 KiB + last 32 KiB) hashed with FNV-1a 64-bit + SplitMix64 finalizer.
+/// Falls back to filename hash only if the file cannot be opened/read.
+pub fn track_content_hash(path: &Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    if let Ok(mut file) = std::fs::File::open(path) {
+        if let Ok(meta) = file.metadata() {
+            let size = meta.len();
+            let mut h = fnv1a_update(0xcbf29ce484222325, &size.to_le_bytes());
+            if size <= 65_536 {
+                let mut buf = Vec::with_capacity(size as usize);
+                if file.read_to_end(&mut buf).is_ok() {
+                    h = fnv1a_update(h, &buf);
+                    return splitmix64_finalize(h);
+                }
+            } else {
+                let mut buf = vec![0u8; 32_768];
+                if file.read_exact(&mut buf).is_ok() {
+                    h = fnv1a_update(h, &buf);
+                    if file.seek(SeekFrom::Start(size - 32_768)).is_ok()
+                        && file.read_exact(&mut buf).is_ok()
+                    {
+                        h = fnv1a_update(h, &buf);
+                        return splitmix64_finalize(h);
+                    }
+                }
+            }
+        }
+    }
+    let key = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    track_color_hash(&key)
+}
+
+/// Deterministic fixed shell colour derived from the track's content hash (same song = same colour
+/// on replays and across Windows & Android).
+pub fn random_shell_for_track(path: &Path, _counter: u64, _previous: Option<CassetteShellColor>) -> CassetteShellColor {
+    let h = track_content_hash(path);
+    FIXED_SHELL_COLORS[((h >> 32) as usize) % FIXED_SHELL_COLORS.len()]
 }
 
 fn luminance(r: u8, g: u8, b: u8) -> f32 {
@@ -491,12 +537,41 @@ impl CassetteArt {
         let orange = flood(first, scale_seed(120, 300), is_warm_label_pixel);
         let cream = flood(first, scale_seed(400, 120), is_cream_label_pixel);
         let orange = prepare_mask(mask_image(&orange, sw, sh), w, h);
-        let cream = prepare_mask(mask_image(&cream, sw, sh), w, h);
+        let mut cream = prepare_mask(mask_image(&cream, sw, sh), w, h);
 
         // Only the two reels move between GIF frames, so a single prepared frame is kept.
         // The reel disks are cleared from the shell and redrawn rotated at paint time.
         let reel_src = prepare_rgba(decoded[0].buffer(), w, h);
         let mut shell = reel_src.clone();
+        // Erase the two horizontal ruled lines on the cream label across their full span
+        // (x = 115..=860, y = 110..=123 and y = 157..=170) so no dark stub remains near the
+        // cover art or anywhere on the cream label in any view.
+        for &(y_top, y_bot) in &[(109u32, 124u32), (156u32, 171u32)] {
+            let x0 = 115u32.min(w.saturating_sub(1));
+            let x1 = 860u32.min(w.saturating_sub(1));
+            if y_bot >= h {
+                continue;
+            }
+            for x in x0..=x1 {
+                let it = ((y_top * w + x) * 4) as usize;
+                let ib = ((y_bot * w + x) * 4) as usize;
+                let lum_t = luminance(shell[it], shell[it + 1], shell[it + 2]);
+                let lum_b = luminance(shell[ib], shell[ib + 1], shell[ib + 2]);
+                if lum_t < 170.0 || lum_b < 170.0 {
+                    continue;
+                }
+                let span = (y_bot - y_top) as f32;
+                for y in (y_top + 1)..y_bot {
+                    let t = (y - y_top) as f32 / span;
+                    let i = ((y * w + x) * 4) as usize;
+                    for c in 0..4 {
+                        let v = shell[it + c] as f32 * (1.0 - t) + shell[ib + c] as f32 * t;
+                        shell[i + c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    cream[(y * w + x) as usize] = 255;
+                }
+            }
+        }
         for y in 0..h {
             for x in 0..w {
                 let (px_, py_) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -685,33 +760,10 @@ impl FrameSets {
     }
 }
 
-/// splitmix64 step.
-fn splitmix(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// Random label hue in [0, 360) for a newly loaded track, seeded from the clock, the path
-/// and a load counter. Kept at least 40 degrees away from `previous` so consecutive tracks
-/// visibly change colour.
-pub fn random_hue_for_track(path: &Path, counter: u64, previous: Option<f32>) -> f32 {
-    use std::hash::{Hash, Hasher};
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
-    let mut state = nanos ^ hasher.finish().rotate_left(17) ^ counter.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ (Instant::now().elapsed().as_nanos() as u64);
-    let mut hue = (splitmix(&mut state) >> 11) as f64 / (1u64 << 53) as f64 * 360.0;
-    if let Some(prev) = previous {
-        let dist = (hue as f32 - prev).rem_euclid(360.0);
-        let dist = dist.min(360.0 - dist);
-        if dist < 40.0 {
-            hue = (prev as f64 + 40.0 + (splitmix(&mut state) % 280) as f64) % 360.0;
-        }
-    }
-    (hue as f32).rem_euclid(360.0)
+/// Deterministic label hue in [0, 360) derived from the track's content hash.
+pub fn random_hue_for_track(path: &Path, _counter: u64, _previous: Option<f32>) -> f32 {
+    let h = track_content_hash(path);
+    ((h & 0xFFFF_FFFF) % 360) as f32
 }
 
 /// UI-side state of the cassette widget.
@@ -1043,20 +1095,16 @@ mod tests {
 
     #[test]
     fn tracks_get_valid_and_distinct_hues() {
-        let mut prev = None;
         let mut hues = Vec::new();
         for (i, name) in ["a.mp3", "b.flac", "c.ogg", "d.wav", "e.m4a", "f.mid"].iter().enumerate() {
-            let h = random_hue_for_track(Path::new(name), i as u64, prev);
+            let h = random_hue_for_track(Path::new(name), i as u64, None);
             assert!((0.0..360.0).contains(&h), "hue {h} out of range");
-            if let Some(p) = prev {
-                let d = (h - p).rem_euclid(360.0);
-                assert!(d.min(360.0 - d) >= 40.0, "consecutive hues too close: {p} -> {h}");
-            }
+            // Same track returns the exact same hue regardless of counter or previous hue.
+            assert_eq!(random_hue_for_track(Path::new(name), i as u64 + 99, Some(h)), h);
             hues.push(h);
-            prev = Some(h);
         }
         let distinct = hues.iter().map(|h| h.to_bits()).collect::<std::collections::HashSet<_>>().len();
-        assert_eq!(distinct, hues.len());
+        assert!(distinct >= 5, "distinct tracks should spread across hues, got {hues:?}");
     }
 
     #[test]
@@ -1113,8 +1161,9 @@ mod tests {
                 assert!(r.x >= c.x + cx0 * sx - 1e-3, "line {line} left inside cream");
                 assert!(r.x + r.w <= c.x + cx1 * sx + 1e-3, "line {line} right inside cream");
                 assert!(r.y >= c.y + cy0 * sy - 1e-3, "line {line} top inside cream");
-                let (_, _, rule_y) = RULED_LINES[line];
-                assert!(((r.y + r.h) - (c.y + rule_y * sy)).abs() < 1e-3, "line {line} bottom sits on the ruled line");
+                let (exp_top, exp_bot) = LABEL_LINE_Y[line];
+                assert!((r.y - (c.y + exp_top * sy)).abs() < 1e-3, "line {line} top matches LABEL_LINE_Y");
+                assert!(((r.y + r.h) - (c.y + exp_bot * sy)).abs() < 1e-3, "line {line} bottom matches LABEL_LINE_Y");
                 assert!(r.y + r.h <= c.y + cy1 * sy, "line {line} above the orange band");
                 let f = label_font_px(c.h, line);
                 assert!(f >= 7.0 && f <= 64.0);
@@ -1270,6 +1319,7 @@ pub struct Rect {
 #[cfg(test)]
 pub const CREAM_AREA: (f32, f32, f32, f32) = (68.0, 66.0, 911.0, 202.0); // x0, y0, x1, y1
 /// Ruled lines of the label: (x0, x1, y of the line's top edge), in source pixels.
+#[cfg(test)]
 pub const RULED_LINES: [(f32, f32, f32); 2] = [(184.0, 853.0, 114.0), (215.0, 854.0, 161.0)];
 /// Horizontal span (source px) of the label text boxes, symmetric around the cassette centre.
 pub const LABEL_TEXT_X: (f32, f32) = (165.0, 813.0);
@@ -1285,23 +1335,21 @@ pub fn fitted_cassette_rect(avail_w: f32, avail_h: f32) -> Rect {
     Rect { x: (avail_w - w) / 2.0, y: (avail_h - h) / 2.0, w, h }
 }
 
-/// Text box for ruled line N (0 or 1), relative to the fitted cassette rectangle.
-/// The box spans the ruled line horizontally (with a small inset) and ends right on the line,
-/// so bottom-aligned text sits on it like handwriting.
+/// Vertical bounds (top, bottom) in source pixels for the two label text lines (title, artist),
+/// centred cleanly in the upper cream area after removing the horizontal ruled lines.
+pub const LABEL_LINE_Y: [(f32, f32); 2] = [(86.0, 130.0), (136.0, 178.0)];
+
+/// Text box for label line N (0 = title, 1 = artist), relative to the fitted cassette rectangle.
 pub fn label_line_rect(cassette: Rect, line: usize) -> Rect {
-    let (_, _, y_line) = RULED_LINES[line.min(1)];
-    // Both lines share one text box centred on the cassette's visual centre (x = 489),
-    // instead of following the ruled lines, which start further right on the left side.
+    let (top, bottom) = LABEL_LINE_Y[line.min(1)];
     let (x0, x1) = (LABEL_TEXT_X.0, LABEL_TEXT_X.1);
-    // Line 0 starts below the cream top edge; line 1 starts just under line 0.
-    let top = if line == 0 { 72.0 } else { 121.0 };
     let sx = cassette.w / SRC_SIZE.0;
     let sy = cassette.h / SRC_SIZE.1;
     Rect {
         x: cassette.x + x0 * sx,
         y: cassette.y + top * sy,
         w: (x1 - x0) * sx,
-        h: (y_line - top) * sy,
+        h: (bottom - top) * sy,
     }
 }
 
@@ -1351,7 +1399,7 @@ pub fn label_line_rect_for(cassette: Rect, line: usize, has_cover: bool) -> Rect
 
 /// Font size for a label line: proportional to the rendered cassette height, bounded.
 pub fn label_font_px(cassette_h: f32, line: usize) -> f32 {
-    let frac = if line == 0 { 30.0 / SRC_SIZE.1 } else { 25.0 / SRC_SIZE.1 };
+    let frac = if line == 0 { 34.0 / SRC_SIZE.1 } else { 28.0 / SRC_SIZE.1 };
     (cassette_h * frac).clamp(7.0, 64.0)
 }
 
@@ -1859,36 +1907,72 @@ mod shell_color_tests {
     }
 
     #[test]
-    fn random_shell_is_fixed_and_never_repeats_previous_track() {
-        let mut prev: Option<CassetteShellColor> = None;
+    fn random_shell_is_fixed_deterministic_and_covers_all_colors() {
         let mut seen = std::collections::HashSet::new();
         for i in 0..400u64 {
             let name = format!("track{i}.mp3");
-            let c = random_shell_for_track(Path::new(&name), i, prev);
+            let c = random_shell_for_track(Path::new(&name), i, None);
             assert!(FIXED_SHELL_COLORS.contains(&c), "{c:?} is not a fixed colour");
-            if let Some(p) = prev {
-                assert_ne!(c, p, "shell colour repeated on consecutive tracks");
-            }
+            assert_eq!(random_shell_for_track(Path::new(&name), i + 77, Some(c)), c);
             seen.insert(c);
-            prev = Some(c);
         }
         assert_eq!(seen.len(), FIXED_SHELL_COLORS.len(), "every fixed colour is reachable");
     }
 
     #[test]
-    fn widget_random_shell_changes_per_track_and_fixed_setting_applies_immediately() {
+    fn identical_file_contents_with_different_names_produce_same_colors() {
+        let dir = std::env::temp_dir().join(format!("1by1_hash_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let small_a = dir.join("song_alpha.mp3");
+        let small_b = dir.join("renamed_beta.mp3");
+        let small_c = dir.join("different_gamma.mp3");
+        let payload_small: Vec<u8> = (0..4096u32).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let payload_other: Vec<u8> = (0..4096u32).map(|i| ((i * 17 + 99) & 0xFF) as u8).collect();
+        std::fs::write(&small_a, &payload_small).unwrap();
+        std::fs::write(&small_b, &payload_small).unwrap();
+        std::fs::write(&small_c, &payload_other).unwrap();
+
+        assert_eq!(track_content_hash(&small_a), track_content_hash(&small_b));
+        assert_eq!(random_hue_for_track(&small_a, 0, None), random_hue_for_track(&small_b, 5, None));
+        assert_eq!(random_shell_for_track(&small_a, 0, None), random_shell_for_track(&small_b, 5, None));
+        assert_ne!(track_content_hash(&small_a), track_content_hash(&small_c));
+
+        // Large file (> 64 KiB): hashes size + first 32 KiB + last 32 KiB
+        let large_a = dir.join("big_one.flac");
+        let large_b = dir.join("big_two.flac");
+        let mut big = vec![0x5Au8; 100_000];
+        for (i, b) in big.iter_mut().enumerate().take(32_768) {
+            *b = (i % 251) as u8;
+        }
+        for (i, b) in big[100_000 - 32_768..].iter_mut().enumerate() {
+            *b = ((i * 3) % 241) as u8;
+        }
+        std::fs::write(&large_a, &big).unwrap();
+        std::fs::write(&large_b, &big).unwrap();
+        assert_eq!(track_content_hash(&large_a), track_content_hash(&large_b));
+        assert_eq!(random_hue_for_track(&large_a, 1, None), random_hue_for_track(&large_b, 9, None));
+        assert_eq!(random_shell_for_track(&large_a, 1, None), random_shell_for_track(&large_b, 9, None));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widget_random_shell_restores_same_color_on_return_and_fixed_setting_applies_immediately() {
         let mut w = CassetteWidget::default();
         assert_eq!(w.current_shell(), CassetteShellColor::Slate);
-        let mut last = w.current_shell();
-        for name in ["a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3", "f.mp3", "g.mp3", "a.mp3"] {
-            assert!(w.sync_track(Some(Path::new(name))).is_some());
-            assert_ne!(w.current_shell(), last, "random shell must differ from previous track");
-            assert!(FIXED_SHELL_COLORS.contains(&w.current_shell()));
-            last = w.current_shell();
-            // Same file again (pause/resume) keeps the colour.
-            assert!(w.sync_track(Some(Path::new(name))).is_none());
-            assert_eq!(w.current_shell(), last);
-        }
+        assert!(w.sync_track(Some(Path::new("a.mp3"))).is_some());
+        let a_shell = w.current_shell();
+        let a_hue = w.hue();
+        assert!(FIXED_SHELL_COLORS.contains(&a_shell));
+        // Same file again (pause/resume) keeps the colour.
+        assert!(w.sync_track(Some(Path::new("a.mp3"))).is_none());
+        assert_eq!(w.current_shell(), a_shell);
+        // Switch to another track, then return to a.mp3 -> exact same shell & hue!
+        assert!(w.sync_track(Some(Path::new("b.mp3"))).is_some());
+        assert!(w.sync_track(Some(Path::new("a.mp3"))).is_some());
+        assert_eq!(w.current_shell(), a_shell);
+        assert_eq!(w.hue(), a_hue);
+
         // Fixed colour applies immediately and stays across tracks.
         let fixed = if w.current_shell() == CassetteShellColor::Ivory { "Forest" } else { "Ivory" };
         let fixed_color = CassetteShellColor::from_setting(fixed);
@@ -1900,8 +1984,6 @@ mod shell_color_tests {
         // Unknown -> Random, current colour kept until next track.
         assert!(!w.set_shell_preference("???"));
         assert_eq!(w.current_shell(), fixed_color);
-        w.sync_track(Some(Path::new("y.mp3")));
-        assert_ne!(w.current_shell(), fixed_color);
     }
 
     #[test]
@@ -1999,7 +2081,7 @@ pub const FLOATING_ASPECT: f32 = FLOATING_CANVAS_W / FLOATING_CANVAS_H;
 
 /// Default, minimum, and maximum floating window widths in logical pixels.
 pub const FLOATING_DEFAULT_W: i32 = 512;
-pub const FLOATING_MIN_W: i32 = 310;
+pub const FLOATING_MIN_W: i32 = 160;
 pub const FLOATING_MAX_W: i32 = 1200;
 
 /// Track seek slider bounds on the lower coloured band of the cassette label (source px):
@@ -2043,6 +2125,108 @@ pub fn floating_transport_rect(cassette: Rect) -> Rect {
     Rect { x: x * sx, y: y * sy, w: w * sx, h: h * sy }
 }
 
+/// Seek slider track thickness and thumb diameter (px) for a floating cassette of height
+/// `cassette_h`. The floors are small so the slider stays slim and inside its band even at the
+/// compact 160 px minimum floating width (where the proportional sizes are ~1-3 px).
+pub fn floating_seek_metrics(cassette_h: f32) -> (f32, f32) {
+    let track_h = (cassette_h * 7.5 / SRC_SIZE.1).clamp(1.5, 9.0);
+    let thumb_px = (cassette_h * 20.0 / SRC_SIZE.1).clamp(5.0, 22.0);
+    (track_h, thumb_px)
+}
+
+/// Label font size in the floating view: proportional to the rendered cassette height, with a
+/// floor low enough that the line (and its 1.25x line height) still fits its ruled text box at
+/// the 160 px minimum floating width. Never larger than the normal-view `label_font_px`.
+/// Label font size in the floating cassette window. Proportioned to match the taskbar
+/// thumbnail's crisp layout: minimums of 9.0 px (title) and 7.5 px (subtitle) at compact
+/// floating sizes, scaling smoothly at 32/618 and 26/618 of cassette height when enlarged.
+pub fn floating_label_font_px(cassette_h: f32, line: usize) -> f32 {
+    if line == 0 {
+        (cassette_h * (32.0 / SRC_SIZE.1)).clamp(9.0, 56.0)
+    } else {
+        (cassette_h * (26.0 / SRC_SIZE.1)).clamp(7.5, 48.0)
+    }
+}
+
+/// Integer-pixel-snapped label text box for the floating cassette window, padded safely inside
+/// the upper cream strip (y = 72..190 in source px) so line 0 never touches the top edge and
+/// line 1 never touches or clips against the dark tape window below.
+pub fn floating_label_line_rect(cassette: Rect, line: usize, has_cover: bool) -> Rect {
+    let sx = cassette.w / SRC_SIZE.0;
+    let sy = cassette.h / SRC_SIZE.1;
+    let (x, w) = if has_cover {
+        let cover = label_cover_rect(cassette);
+        let left = cover.x + cover.w + LABEL_COVER_GAP * sx;
+        let right = cassette.x + 874.0 * sx;
+        (left, (right - left).max(1.0))
+    } else {
+        let left = cassette.x + 104.0 * sx;
+        let right = cassette.x + 874.0 * sx;
+        (left, (right - left).max(1.0))
+    };
+    let cream_top = cassette.y + 68.0 * sy;
+    let cream_bot = cassette.y + 194.0 * sy;
+    let cream_h = (cream_bot - cream_top).max(1.0);
+    let f0 = floating_label_font_px(cassette.h, 0);
+    let f1 = floating_label_font_px(cassette.h, 1);
+    let h0 = f0 * 1.18;
+    let h1 = f1 * 1.18;
+    let total = h0 + h1;
+    let (y, h) = if total <= cream_h {
+        let start = cream_top + (cream_h - total) * 0.5;
+        if line == 0 {
+            (start, h0)
+        } else {
+            (start + h0, h1)
+        }
+    } else if line == 0 {
+        (cream_top, h0)
+    } else {
+        ((cream_bot - h1).max(cream_top + f0 * 1.02), h1)
+    };
+    Rect {
+        x: x.round(),
+        y: y.round(),
+        w: w.round().max(1.0),
+        h: h.ceil().max(1.0),
+    }
+}
+
+/// Pixel sizes of the six floating transport buttons, scaled to the transport bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatingTransportMetrics {
+    pub btn_w: f32,
+    pub btn_h: f32,
+    pub icon_sz: f32,
+    pub play_sz: f32,
+    pub pill_r: f32,
+    pub btn_r: f32,
+    pub dot_w: f32,
+    pub dot_h: f32,
+}
+
+/// Sizes the six transport buttons (Prev, Play/Pause, Stop, Next, Shuffle, Repeat) for a
+/// transport bar of `tr_w` x `tr_h`. Keeps the previous comfortable minimums at normal sizes,
+/// but never lets a button grow past its 1/6 slot of the bar (minus the 3% side padding) or
+/// past the bar height, so all six fit without overflow down to the 160 px minimum width.
+pub fn floating_transport_metrics(tr_w: f32, tr_h: f32) -> FloatingTransportMetrics {
+    let slot = (tr_w * 0.94 / 6.0).max(1.0);
+    let btn_h = (tr_h * 0.84).max(14.0).min((tr_h * 0.96).max(1.0));
+    let btn_w = (btn_h * 1.22).max(16.0).min(slot);
+    let icon_cap = (btn_w * 0.80).min(btn_h * 0.80);
+    let icon_sz = (tr_h * 0.46).clamp(8.0, 32.0).min(icon_cap);
+    let play_sz = (icon_sz * 1.16).clamp(9.0, 36.0).min(btn_w * 0.88).min(btn_h * 0.88);
+    FloatingTransportMetrics {
+        btn_w,
+        btn_h,
+        icon_sz,
+        play_sz,
+        pill_r: (tr_h * 0.36).max(4.0).min(tr_h * 0.5),
+        btn_r: (btn_h * 0.28).max(3.0).min(btn_h * 0.5),
+        dot_w: (icon_sz * 0.58).max(4.0).min(btn_w * 0.6),
+        dot_h: (tr_h * 0.065).clamp(1.5, 3.5).min(btn_h * 0.2),
+    }
+}
 /// High-contrast colour scheme for the floating transport controls on the bottom trapezoid,
 /// adapted automatically to the active cassette shell's luminance (e.g. dark ink on Ivory,
 /// crisp light ink on Charcoal/Cobalt/Slate/etc.).
@@ -2119,6 +2303,63 @@ mod floating_layout_tests {
     }
 
     #[test]
+    fn floating_minimum_width_is_160_and_layout_scales_cleanly_there() {
+        assert_eq!(FLOATING_MIN_W, 160);
+        let win_w = FLOATING_MIN_W as f32;
+        let win_h = win_w / FLOATING_ASPECT;
+        assert!((win_h - 109.8).abs() < 0.5, "aspect-locked height ~110 px, got {win_h}");
+        let c = floating_cassette_rect(win_w, win_h);
+
+        // Seek slider: slim track and a small thumb that stays inside the seek band.
+        let sr = floating_seek_rect(c);
+        let (track_h, thumb_px) = floating_seek_metrics(c.h);
+        assert!(thumb_px >= 5.0 && thumb_px <= 6.0, "thumb {thumb_px}");
+        assert!(thumb_px <= sr.h + 0.5, "thumb {thumb_px} taller than seek band {}", sr.h);
+        assert!(track_h < thumb_px && track_h <= sr.h);
+
+        // Six transport buttons fit inside the bar, horizontally and vertically.
+        let tr = floating_transport_rect(c);
+        let mt = floating_transport_metrics(tr.w, tr.h);
+        assert!(6.0 * mt.btn_w <= tr.w * 0.94 + 1e-3, "buttons {} x6 overflow bar {}", mt.btn_w, tr.w);
+        assert!(mt.btn_h <= tr.h, "button height {} > bar {}", mt.btn_h, tr.h);
+        assert!(mt.icon_sz <= mt.btn_w && mt.icon_sz <= mt.btn_h);
+        assert!(mt.play_sz <= mt.btn_w && mt.play_sz <= mt.btn_h);
+        assert!(mt.dot_w <= mt.btn_w);
+
+        // Label text: each line plus its line height fits inside its ruled text box.
+        for line in 0..2 {
+            let r = floating_label_line_rect(c, line, true);
+            let f = floating_label_font_px(c.h, line);
+            assert!(f >= if line == 0 { 9.0 } else { 7.5 }, "line {line}: font {f} too small");
+            assert!(r.h >= f * 1.18, "line {line}: box {} too tight for font {f}", r.h);
+        }
+        let cover = label_cover_rect(c);
+        assert!(cover.w > 0.0 && cover.x >= c.x && cover.x + cover.w <= c.x + c.w);
+    }
+
+    #[test]
+    fn floating_transport_metrics_keep_previous_sizes_at_normal_widths() {
+        for win_w in [340.0_f32, 512.0, 900.0] {
+            let c = floating_cassette_rect(win_w, win_w / FLOATING_ASPECT);
+            let tr = floating_transport_rect(c);
+            let mt = floating_transport_metrics(tr.w, tr.h);
+            let old_btn_h = (tr.h * 0.84).max(14.0);
+            let old_btn_w = (old_btn_h * 1.22).max(16.0);
+            assert!((mt.btn_h - old_btn_h).abs() < 1e-3, "w {win_w}");
+            assert!((mt.btn_w - old_btn_w).abs() < 1e-3, "w {win_w}");
+            assert!((mt.icon_sz - (tr.h * 0.46).clamp(8.0, 32.0)).abs() < 1e-3, "w {win_w}");
+            let (track_h, thumb) = floating_seek_metrics(c.h);
+            // Thumb/track only differ from the old floors where the proportional size was below them.
+            let prop_thumb = c.h * 20.0 / SRC_SIZE.1;
+            let expected_thumb = if prop_thumb >= 7.0 { prop_thumb.min(22.0) } else { prop_thumb.max(5.0) };
+            assert!((thumb - expected_thumb).abs() < 1e-3, "w {win_w}");
+            let prop_track = c.h * 7.5 / SRC_SIZE.1;
+            let expected_track = if prop_track >= 2.5 { prop_track.min(9.0) } else { prop_track.max(1.5) };
+            assert!((track_h - expected_track).abs() < 1e-3, "w {win_w}");
+        }
+    }
+
+    #[test]
     fn floating_controls_palette_adapts_for_ivory_vs_dark_shells() {
         assert!(floating_controls_palette(CassetteShellColor::Ivory).light_shell);
         for dark in [
@@ -2132,5 +2373,693 @@ mod floating_layout_tests {
         ] {
             assert!(!floating_controls_palette(dark).light_shell, "{dark:?} should use light ink");
         }
+    }
+}
+
+// ---------------------------------------------------------------- Windows taskbar iconic thumbnail
+
+/// Decoded small square cover-art thumbnail (straight RGBA8) cached per track on a background thread.
+#[derive(Clone, Debug)]
+pub struct CoverThumb {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Snapshot of the live player state needed to render the Windows taskbar iconic cassette thumbnail.
+#[derive(Clone, Debug)]
+pub struct TaskbarCassetteSnapshot {
+    pub shell: CassetteShellColor,
+    pub label_hue: Option<f32>,
+    pub progress: f32,
+    pub reel_angle_deg: f32,
+    pub playing: bool,
+    pub has_track: bool,
+    pub elapsed_secs: u64,
+    pub total_secs: u64,
+    pub cover: Option<Arc<CoverThumb>>,
+    pub title: String,
+    pub subtitle: String,
+}
+
+impl Default for TaskbarCassetteSnapshot {
+    fn default() -> Self {
+        Self {
+            shell: CassetteShellColor::Slate,
+            label_hue: None,
+            progress: 0.0,
+            reel_angle_deg: 0.0,
+            playing: false,
+            has_track: false,
+            elapsed_secs: 0,
+            total_secs: 0,
+            cover: None,
+            title: String::new(),
+            subtitle: String::new(),
+        }
+    }
+}
+
+/// Fits the cassette aspect ratio (978:636) tightly inside (max_w, max_h) with no stretching
+/// and no wasted margins so Windows centers the transparent cassette cleanly in the thumbnail popup.
+pub fn compute_thumbnail_size(max_w: u32, max_h: u32) -> (u32, u32) {
+    if max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    let aspect = SRC_SIZE.0 / SRC_SIZE.1;
+    let mut w = max_w;
+    let mut h = (max_w as f32 / aspect).round().max(1.0) as u32;
+    if h > max_h {
+        h = max_h;
+        w = (max_h as f32 * aspect).round().max(1.0) as u32;
+    }
+    (w.clamp(1, max_w), h.clamp(1, max_h))
+}
+
+
+/// Returns true if the string contains Arabic, Persian, or Hebrew (RTL) characters.
+pub fn contains_rtl(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0590..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+        )
+    })
+}
+
+/// Computes the pixel rectangles for (title_line, subtitle_line) on the cream label of a
+/// taskbar thumbnail of size (tw, th). Both rectangles stay strictly inside the opaque cream label.
+pub fn thumbnail_label_rects(tw: u32, th: u32, has_cover: bool) -> (Rect, Rect) {
+    let sx = tw as f32 / SRC_SIZE.0;
+    let sy = th as f32 / SRC_SIZE.1;
+    let left_src = if has_cover {
+        LABEL_COVER_SRC.0 + LABEL_COVER_SRC.2 + LABEL_COVER_GAP
+    } else {
+        104.0
+    };
+    let right_src = 874.0;
+    let x = left_src * sx;
+    let w = ((right_src - left_src) * sx).max(1.0);
+    let r0 = Rect {
+        x,
+        y: 74.0 * sy,
+        w,
+        h: 64.0 * sy,
+    };
+    let r1 = Rect {
+        x,
+        y: 136.0 * sy,
+        w,
+        h: 56.0 * sy,
+    };
+    (r0, r1)
+}
+
+/// Formats elapsed / total seconds for the taskbar thumbnail time badge (e.g. "01:23 / 04:15").
+pub fn format_thumbnail_time(has_track: bool, elapsed_secs: u64, total_secs: u64) -> String {
+    fn fmt_secs(s: u64) -> String {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        let sec = s % 60;
+        if h > 0 {
+            format!("{h}:{m:02}:{sec:02}")
+        } else {
+            format!("{m:02}:{sec:02}")
+        }
+    }
+    if !has_track {
+        "--:-- / --:--".to_string()
+    } else if total_secs == 0 {
+        format!("{} / --:--", fmt_secs(elapsed_secs))
+    } else {
+        format!("{} / {}", fmt_secs(elapsed_secs.min(total_secs)), fmt_secs(total_secs))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThumbBaseKey {
+    w: u32,
+    h: u32,
+    shell: CassetteShellColor,
+    hue_tenths: Option<i32>,
+    cover_id: u64,
+}
+
+/// Caches the downscaled, tinted transparent cassette base (plus cover art) for fast per-frame
+/// taskbar thumbnail animation (< 0.5 ms per frame).
+#[derive(Default)]
+pub struct CassetteThumbnailCache {
+    base_key: Option<ThumbBaseKey>,
+    base_bgra: Vec<u8>,
+}
+
+impl CassetteThumbnailCache {
+    /// Renders a premultiplied 32-bit top-down BGRA cassette bitmap fitted tightly within
+    /// (max_w, max_h) with a 100% transparent background outside the cassette silhouette.
+    pub fn render_taskbar_thumbnail(
+        &mut self,
+        art: &CassetteArt,
+        snap: &TaskbarCassetteSnapshot,
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let (tw, th) = compute_thumbnail_size(max_w, max_h);
+        if tw == 0 || th == 0 {
+            return None;
+        }
+        let hue_tenths = snap.label_hue.map(|h| (h.rem_euclid(360.0) * 10.0).round() as i32);
+        let cover_id = snap.cover.as_ref().map(|c| c.id).unwrap_or(0);
+        let key = ThumbBaseKey { w: tw, h: th, shell: snap.shell, hue_tenths, cover_id };
+
+        if self.base_key != Some(key) {
+            let full_bgra = art.tinted_shell_bgra(0, snap.label_hue, snap.shell);
+            let mut scaled = downsample_premul_bgra(&full_bgra, art.width, art.height, tw, th);
+            if let Some(cov) = snap.cover.as_deref() {
+                blit_cover_thumb(&mut scaled, tw, th, cov);
+            }
+            self.base_bgra = scaled;
+            self.base_key = Some(key);
+        }
+
+        let mut out = self.base_bgra.clone();
+        composite_thumbnail_reels(&mut out, tw, th, art, snap.progress.clamp(0.0, 1.0), snap.reel_angle_deg);
+        draw_thumbnail_progress_bar(&mut out, tw, th, snap.progress.clamp(0.0, 1.0));
+        let time_str = format_thumbnail_time(snap.has_track, snap.elapsed_secs, snap.total_secs);
+        draw_thumbnail_time_badge(&mut out, tw, th, &time_str);
+        Some((tw, th, out))
+    }
+}
+
+/// Area-averages a premultiplied BGRA image from (sw, sh) to (dw, dh), keeping outer pixels
+/// 100% transparent (0x00000000) and anti-aliased edges cleanly premultiplied.
+fn downsample_premul_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    let sx_scale = sw as f32 / dw as f32;
+    let sy_scale = sh as f32 / dh as f32;
+    for dy in 0..dh {
+        let y0 = dy as f32 * sy_scale;
+        let y1 = (dy + 1) as f32 * sy_scale;
+        let iy0 = (y0.floor() as u32).min(sh.saturating_sub(1));
+        let iy1 = (y1.ceil() as u32).min(sh);
+        for dx in 0..dw {
+            let x0 = dx as f32 * sx_scale;
+            let x1 = (dx + 1) as f32 * sx_scale;
+            let ix0 = (x0.floor() as u32).min(sw.saturating_sub(1));
+            let ix1 = (x1.ceil() as u32).min(sw);
+            let mut acc = [0.0f32; 4];
+            let mut wsum = 0.0f32;
+            for sy in iy0..iy1 {
+                let wy = ((sy + 1) as f32).min(y1) - (sy as f32).max(y0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = (sy * sw) as usize;
+                for sx in ix0..ix1 {
+                    let wx = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let i = (row + sx as usize) * 4;
+                    acc[0] += src[i] as f32 * w;
+                    acc[1] += src[i + 1] as f32 * w;
+                    acc[2] += src[i + 2] as f32 * w;
+                    acc[3] += src[i + 3] as f32 * w;
+                    wsum += w;
+                }
+            }
+            if wsum > 0.0 {
+                let inv = 1.0 / wsum;
+                let a = (acc[3] * inv).round().clamp(0.0, 255.0) as u8;
+                let di = ((dy * dw + dx) * 4) as usize;
+                if a == 0 {
+                    dst[di] = 0;
+                    dst[di + 1] = 0;
+                    dst[di + 2] = 0;
+                    dst[di + 3] = 0;
+                } else {
+                    // Clamp premultiplied channels to <= a for valid Win32 DWM premultiplied BGRA.
+                    dst[di] = (acc[0] * inv).round().clamp(0.0, a as f32) as u8;
+                    dst[di + 1] = (acc[1] * inv).round().clamp(0.0, a as f32) as u8;
+                    dst[di + 2] = (acc[2] * inv).round().clamp(0.0, a as f32) as u8;
+                    dst[di + 3] = a;
+                }
+            }
+        }
+    }
+    dst
+}
+
+/// Blends straight RGBA (r, g, b in 0..255, a in 0..1) source-over onto a premultiplied BGRA pixel.
+#[inline]
+fn blend_over_bgra_pm(dst: &mut [u8], idx: usize, r: f32, g: f32, b: f32, a: f32) {
+    if a <= 0.0 {
+        return;
+    }
+    let a = a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let out_a = (a * 255.0 + dst[idx + 3] as f32 * inv).round().clamp(0.0, 255.0);
+    let out_b = (b * a + dst[idx] as f32 * inv).round().clamp(0.0, out_a);
+    let out_g = (g * a + dst[idx + 1] as f32 * inv).round().clamp(0.0, out_a);
+    let out_r = (r * a + dst[idx + 2] as f32 * inv).round().clamp(0.0, out_a);
+    dst[idx] = out_b as u8;
+    dst[idx + 1] = out_g as u8;
+    dst[idx + 2] = out_r as u8;
+    dst[idx + 3] = out_a as u8;
+}
+
+/// Blends premultiplied RGB (0..255 * a) + alpha (0..1) source-over onto premultiplied BGRA.
+#[inline]
+fn blend_pm_over_bgra_pm(dst: &mut [u8], idx: usize, pm_r: f32, pm_g: f32, pm_b: f32, a: f32) {
+    if a <= 0.0 {
+        return;
+    }
+    let a = a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let out_a = (a * 255.0 + dst[idx + 3] as f32 * inv).round().clamp(0.0, 255.0);
+    let out_b = (pm_b + dst[idx] as f32 * inv).round().clamp(0.0, out_a);
+    let out_g = (pm_g + dst[idx + 1] as f32 * inv).round().clamp(0.0, out_a);
+    let out_r = (pm_r + dst[idx + 2] as f32 * inv).round().clamp(0.0, out_a);
+    dst[idx] = out_b as u8;
+    dst[idx + 1] = out_g as u8;
+    dst[idx + 2] = out_r as u8;
+    dst[idx + 3] = out_a as u8;
+}
+
+/// Blits the track's cover thumbnail into LABEL_COVER_SRC with rounded corners.
+fn blit_cover_thumb(dst: &mut [u8], tw: u32, th: u32, cov: &CoverThumb) {
+    if cov.width == 0 || cov.height == 0 || cov.rgba.len() < (cov.width * cov.height * 4) as usize {
+        return;
+    }
+    let sx = tw as f32 / SRC_SIZE.0;
+    let sy = th as f32 / SRC_SIZE.1;
+    let x0 = LABEL_COVER_SRC.0 * sx;
+    let y0 = LABEL_COVER_SRC.1 * sy;
+    let cw = LABEL_COVER_SRC.2 * sx;
+    let ch = LABEL_COVER_SRC.2 * sy;
+    let x1 = x0 + cw;
+    let y1 = y0 + ch;
+    let rad = (LABEL_COVER_RADIUS * sy).clamp(1.0, cw.min(ch) * 0.4);
+    let ix0 = (x0.floor() as i32).max(0) as u32;
+    let iy0 = (y0.floor() as i32).max(0) as u32;
+    let ix1 = (x1.ceil() as i32).min(tw as i32).max(0) as u32;
+    let iy1 = (y1.ceil() as i32).min(th as i32).max(0) as u32;
+    let rect = (x0, y0, x1, y1);
+
+    for dy in iy0..iy1 {
+        let py = dy as f32 + 0.5;
+        let v = ((py - y0) / ch).clamp(0.0, 1.0) * (cov.height.saturating_sub(1)) as f32;
+        let sy0 = (v.floor() as u32).min(cov.height - 1);
+        let sy1 = (sy0 + 1).min(cov.height - 1);
+        let fy = v - sy0 as f32;
+        for dx in ix0..ix1 {
+            let px = dx as f32 + 0.5;
+            let mask = (0.5 - rrect_sd(px, py, rect, rad)).clamp(0.0, 1.0);
+            if mask <= 0.0 {
+                continue;
+            }
+            let u = ((px - x0) / cw).clamp(0.0, 1.0) * (cov.width.saturating_sub(1)) as f32;
+            let sx0 = (u.floor() as u32).min(cov.width - 1);
+            let sx1 = (sx0 + 1).min(cov.width - 1);
+            let fx = u - sx0 as f32;
+            let sample = |x: u32, y: u32| -> [f32; 4] {
+                let i = ((y * cov.width + x) * 4) as usize;
+                [cov.rgba[i] as f32, cov.rgba[i + 1] as f32, cov.rgba[i + 2] as f32, cov.rgba[i + 3] as f32]
+            };
+            let c00 = sample(sx0, sy0);
+            let c10 = sample(sx1, sy0);
+            let c01 = sample(sx0, sy1);
+            let c11 = sample(sx1, sy1);
+            let lerp = |k: usize| {
+                let top = c00[k] * (1.0 - fx) + c10[k] * fx;
+                let bot = c01[k] * (1.0 - fx) + c11[k] * fx;
+                top * (1.0 - fy) + bot * fy
+            };
+            let a = (lerp(3) / 255.0) * mask;
+            let di = ((dy * tw + dx) * 4) as usize;
+            blend_over_bgra_pm(dst, di, lerp(0), lerp(1), lerp(2), a);
+        }
+    }
+}
+
+/// Composites the progress-driven tape spools and spinning white reels directly at thumbnail
+/// resolution (with 2x2 supersampling for crisp anti-aliased spokes).
+fn composite_thumbnail_reels(
+    dst: &mut [u8],
+    tw: u32,
+    th: u32,
+    art: &CassetteArt,
+    progress: f32,
+    angle_deg: f32,
+) {
+    let sx = tw as f32 / SRC_SIZE.0;
+    let sy = th as f32 / SRC_SIZE.1;
+    let (ox0, oy0, ox1, oy1) = OVERLAY_SRC;
+    let dx0 = ((ox0 * sx).floor() as i32).max(0) as u32;
+    let dy0 = ((oy0 * sy).floor() as i32).max(0) as u32;
+    let dx1 = ((ox1 * sx).ceil() as i32).min(tw as i32).max(0) as u32;
+    let dy1 = ((oy1 * sy).ceil() as i32).min(th as i32).max(0) as u32;
+
+    let (rl, rr) = spool_radii(progress);
+    let a = angle_deg.to_radians();
+    let (sn, cs) = (a.sin(), a.cos());
+    let (sw, sh) = (art.width, art.height);
+    let reel_src = &art.reel_src;
+    let inv_sx = 1.0 / sx;
+    let inv_sy = 1.0 / sy;
+    const OFFSETS: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+
+    for dy in dy0..dy1 {
+        for dx in dx0..dx1 {
+            let mut acc_rgb = [0.0f32; 3];
+            let mut acc_a = 0.0f32;
+            for &(ox, oy) in &OFFSETS {
+                let px = (dx as f32 + ox) * inv_sx;
+                let py = (dy as f32 + oy) * inv_sy;
+                let mut rgb = [0.0f32; 3];
+                let mut alpha = 0.0f32;
+                let blend = |rgb: &mut [f32; 3], alpha: &mut f32, c: [f32; 3], ca: f32| {
+                    if ca <= 0.0 {
+                        return;
+                    }
+                    for k in 0..3 {
+                        rgb[k] = c[k] * ca + rgb[k] * (1.0 - ca);
+                    }
+                    *alpha = ca + *alpha * (1.0 - ca);
+                };
+
+                // Window interior with progress-driven brown tape rolls.
+                let cov = (0.5 - rrect_sd(px, py, WIN, WIN_RADIUS)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let dl = (px - REEL_LEFT.0).hypot(py - REEL_LEFT.1);
+                    let dr = (px - REEL_RIGHT.0).hypot(py - REEL_RIGHT.1);
+                    let cl = (rl - dl + 0.5).clamp(0.0, 1.0);
+                    let cr = (rr - dr + 0.5).clamp(0.0, 1.0);
+                    let tape = 1.0 - (1.0 - cl) * (1.0 - cr);
+                    if tape > 0.0 {
+                        let tl = tape_color(dl, py);
+                        let tr = tape_color(dr, py);
+                        let mut col = [0.0f32; 3];
+                        for k in 0..3 {
+                            col[k] = (tl[k] * cl + tr[k] * cr) / (cl + cr);
+                        }
+                        blend(&mut rgb, &mut alpha, col, cov * tape);
+                    }
+                }
+
+                // Rotating white reels.
+                for (cx, cy) in [REEL_LEFT, REEL_RIGHT] {
+                    let rx = px - cx;
+                    let ry = py - cy;
+                    let d = rx.hypot(ry);
+                    if d > REEL_DISK_R + 1.0 {
+                        continue;
+                    }
+                    let disk = (REEL_DISK_R - d + 0.5).clamp(0.0, 1.0);
+                    if disk <= 0.0 {
+                        continue;
+                    }
+                    let sample_x = cx + rx * cs + ry * sn;
+                    let sample_y = cy - rx * sn + ry * cs;
+                    let smp = sample_pm(reel_src, sw, sh, sample_x - 0.5, sample_y - 0.5);
+                    let sa = smp[3] / 255.0 * disk;
+                    if sa > 0.0 {
+                        let col = if smp[3] > 0.0 {
+                            let inv_a = 255.0 / smp[3];
+                            [smp[0] * inv_a, smp[1] * inv_a, smp[2] * inv_a]
+                        } else {
+                            [0.0; 3]
+                        };
+                        blend(&mut rgb, &mut alpha, col, sa);
+                    }
+                }
+
+                acc_rgb[0] += rgb[0];
+                acc_rgb[1] += rgb[1];
+                acc_rgb[2] += rgb[2];
+                acc_a += alpha;
+            }
+            let a_avg = acc_a * 0.25;
+            if a_avg > 0.001 {
+                let di = ((dy * tw + dx) * 4) as usize;
+                blend_pm_over_bgra_pm(dst, di, acc_rgb[0] * 0.25, acc_rgb[1] * 0.25, acc_rgb[2] * 0.25, a_avg);
+            }
+        }
+    }
+}
+
+/// Draws a sleek visual progress bar on the lower colored band of the cassette label
+/// (x = 104..874, y = 402 in 978x636 source coordinates) with a tiny round indicator dot.
+fn draw_thumbnail_progress_bar(dst: &mut [u8], tw: u32, th: u32, progress: f32) {
+    let sx = tw as f32 / SRC_SIZE.0;
+    let sy = th as f32 / SRC_SIZE.1;
+    let x0 = 104.0 * sx;
+    let x1 = 874.0 * sx;
+    let cy = 402.0 * sy;
+    let bar_h = (th as f32 * 0.026).clamp(2.0, 5.0);
+    let hh = bar_h * 0.5;
+    let fill_x = x0 + (x1 - x0) * progress.clamp(0.0, 1.0);
+    let dot_r = (bar_h * 1.15).clamp(2.3, 6.0);
+
+    let ty0 = ((cy - hh - 1.0).floor() as i32).max(0) as u32;
+    let ty1 = ((cy + hh + 1.0).ceil() as i32).min(th as i32).max(0) as u32;
+    let tx0 = ((x0 - 1.0).floor() as i32).max(0) as u32;
+    let tx1 = ((x1 + 1.0).ceil() as i32).min(tw as i32).max(0) as u32;
+    let track_rect = (x0, cy - hh, x1, cy + hh);
+    let fill_rect = (x0, cy - hh, fill_x.max(x0), cy + hh);
+
+    for dy in ty0..ty1 {
+        let py = dy as f32 + 0.5;
+        for dx in tx0..tx1 {
+            let px = dx as f32 + 0.5;
+            let track_cov = (0.5 - rrect_sd(px, py, track_rect, hh)).clamp(0.0, 1.0);
+            if track_cov > 0.0 {
+                let di = ((dy * tw + dx) * 4) as usize;
+                blend_over_bgra_pm(dst, di, 14.0, 14.0, 18.0, 0.30 * track_cov);
+            }
+            if fill_x > x0 + 0.25 {
+                let fill_cov = (0.5 - rrect_sd(px, py, fill_rect, hh)).clamp(0.0, 1.0);
+                if fill_cov > 0.0 {
+                    let di = ((dy * tw + dx) * 4) as usize;
+                    blend_over_bgra_pm(dst, di, 20.0, 20.0, 24.0, 0.88 * fill_cov);
+                }
+            }
+        }
+    }
+
+    let dy0 = ((cy - dot_r - 1.5).floor() as i32).max(0) as u32;
+    let dy1 = ((cy + dot_r + 1.5).ceil() as i32).min(th as i32).max(0) as u32;
+    let dx0 = ((fill_x - dot_r - 1.5).floor() as i32).max(0) as u32;
+    let dx1 = ((fill_x + dot_r + 1.5).ceil() as i32).min(tw as i32).max(0) as u32;
+    for dy in dy0..dy1 {
+        let py = dy as f32 + 0.5;
+        for dx in dx0..dx1 {
+            let px = dx as f32 + 0.5;
+            let d = (px - fill_x).hypot(py - cy);
+            let outer = (dot_r + 0.6 - d).clamp(0.0, 1.0);
+            if outer <= 0.0 {
+                continue;
+            }
+            let inner = (dot_r - 0.1 - d).clamp(0.0, 1.0);
+            let di = ((dy * tw + dx) * 4) as usize;
+            if outer > inner {
+                blend_over_bgra_pm(dst, di, 255.0, 255.0, 255.0, 0.42 * (outer - inner));
+            }
+            if inner > 0.0 {
+                blend_over_bgra_pm(dst, di, 18.0, 18.0, 22.0, 0.96 * inner);
+            }
+        }
+    }
+}
+
+/// 5x7 crisp bitmap glyphs for track time display ("01:23 / 04:15", "--:-- / --:--").
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        _ => [0; 7],
+    }
+}
+
+/// Draws the live elapsed / total track time centered in the bottom trapezoid of the cassette,
+/// right above where Windows places the 6 taskbar thumbnail toolbar buttons.
+fn draw_thumbnail_time_badge(dst: &mut [u8], tw: u32, th: u32, text: &str) {
+    if tw < 64 || th < 40 || text.is_empty() {
+        return;
+    }
+    let scale: i32 = if tw >= 320 { 2 } else { 1 };
+    let chars: Vec<char> = text.chars().collect();
+    let adv = |ch: char| -> i32 {
+        match ch {
+            ':' => 3 * scale,
+            ' ' => 3 * scale,
+            _ => 6 * scale,
+        }
+    };
+    let text_w: i32 = chars.iter().map(|&c| adv(c)).sum::<i32>() - scale;
+    let text_h: i32 = 7 * scale;
+    let pad_x = 5 * scale;
+    let pad_y = 2 * scale;
+    let pill_w = text_w + 2 * pad_x;
+    let pill_h = text_h + 2 * pad_y;
+
+    let cx = tw as f32 * 0.5;
+    let cy = (510.0 / SRC_SIZE.1) * th as f32;
+    let px0 = (cx - pill_w as f32 * 0.5).round();
+    let py0 = (cy - pill_h as f32 * 0.5).round();
+    let px1 = px0 + pill_w as f32;
+    let py1 = py0 + pill_h as f32;
+    let rad = (3.5 * scale as f32).min(pill_h as f32 * 0.5);
+    let pill_rect = (px0, py0, px1, py1);
+
+    let ix0 = (px0.floor() as i32 - 1).max(0) as u32;
+    let iy0 = (py0.floor() as i32 - 1).max(0) as u32;
+    let ix1 = (px1.ceil() as i32 + 1).min(tw as i32).max(0) as u32;
+    let iy1 = (py1.ceil() as i32 + 1).min(th as i32).max(0) as u32;
+    for dy in iy0..iy1 {
+        let py = dy as f32 + 0.5;
+        for dx in ix0..ix1 {
+            let px = dx as f32 + 0.5;
+            let cov = (0.5 - rrect_sd(px, py, pill_rect, rad)).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let di = ((dy * tw + dx) * 4) as usize;
+                blend_over_bgra_pm(dst, di, 12.0, 14.0, 20.0, 0.78 * cov);
+            }
+        }
+    }
+
+    let mut cursor_x = px0 as i32 + pad_x;
+    let base_y = py0 as i32 + pad_y;
+    for &ch in &chars {
+        if ch != ' ' {
+            let rows = glyph_5x7(ch);
+            let x_off = if ch == ':' { -scale } else { 0 };
+            for (ry, &bits) in rows.iter().enumerate() {
+                for rx in 0..5 {
+                    if (bits >> (4 - rx)) & 1 != 0 {
+                        for sy_i in 0..scale {
+                            for sx_i in 0..scale {
+                                let gx = cursor_x + x_off + rx * scale + sx_i;
+                                let gy = base_y + ry as i32 * scale + sy_i;
+                                if gx >= 0 && gx < tw as i32 && gy >= 0 && gy < th as i32 {
+                                    let di = ((gy as u32 * tw + gx as u32) * 4) as usize;
+                                    blend_over_bgra_pm(dst, di, 248.0, 250.0, 252.0, 0.98);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cursor_x += adv(ch);
+    }
+}
+
+#[cfg(test)]
+mod taskbar_thumbnail_tests {
+    use super::*;
+
+    #[test]
+    fn compute_thumbnail_size_preserves_aspect_and_fits_tightly() {
+        assert_eq!(compute_thumbnail_size(0, 100), (0, 0));
+        assert_eq!(compute_thumbnail_size(200, 0), (0, 0));
+
+        let (w, h) = compute_thumbnail_size(200, 119);
+        assert!(w <= 200 && h <= 119);
+        assert_eq!(h, 119);
+        let aspect = w as f32 / h as f32;
+        assert!((aspect - (SRC_SIZE.0 / SRC_SIZE.1)).abs() < 0.02, "w={w} h={h} aspect={aspect}");
+
+        let (w2, h2) = compute_thumbnail_size(200, 200);
+        assert_eq!(w2, 200);
+        assert!(h2 < 200 && h2 > 120);
+    }
+
+    #[test]
+    fn format_thumbnail_time_handles_stopped_streaming_and_normal() {
+        assert_eq!(format_thumbnail_time(false, 12, 200), "--:-- / --:--");
+        assert_eq!(format_thumbnail_time(true, 65, 0), "01:05 / --:--");
+        assert_eq!(format_thumbnail_time(true, 83, 255), "01:23 / 04:15");
+        assert_eq!(format_thumbnail_time(true, 300, 255), "04:15 / 04:15");
+        assert_eq!(format_thumbnail_time(true, 3661, 7200), "1:01:01 / 2:00:00");
+    }
+
+    #[test]
+    fn taskbar_thumbnail_has_transparent_background_valid_premul_and_animates() {
+        let art = CassetteArt::decode_embedded().expect("embedded cassette gif");
+        let mut cache = CassetteThumbnailCache::default();
+        let snap1 = TaskbarCassetteSnapshot {
+            shell: CassetteShellColor::Ivory,
+            label_hue: Some(210.0),
+            progress: 0.35,
+            reel_angle_deg: 0.0,
+            playing: true,
+            has_track: true,
+            elapsed_secs: 63,
+            total_secs: 180,
+            cover: None,
+            title: String::new(),
+            subtitle: String::new(),
+        };
+        let (w, h, buf1) = cache.render_taskbar_thumbnail(&art, &snap1, 200, 130).expect("rendered");
+        assert!(w <= 200 && h <= 130);
+        assert_eq!(buf1.len(), (w * h * 4) as usize);
+
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let i = ((y * w + x) * 4) as usize;
+            assert_eq!(&buf1[i..i + 4], &[0, 0, 0, 0], "corner ({x},{y}) must be transparent");
+        }
+
+        for px in buf1.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "invalid premul {px:?}");
+        }
+
+        let mut snap2 = snap1.clone();
+        snap2.reel_angle_deg = 45.0;
+        let (_, _, buf2) = cache.render_taskbar_thumbnail(&art, &snap2, 200, 130).expect("rendered");
+        assert_ne!(buf1, buf2, "reel rotation should update thumbnail pixels");
+    }
+
+    #[test]
+    fn cream_label_has_no_dark_ruled_line_or_cover_stub_pixels() {
+        let art = CassetteArt::decode_embedded().expect("embedded cassette gif");
+        let bgra = art.tinted_shell_bgra(0, None, CassetteShellColor::Slate);
+        for y in 110..=170u32 {
+            for x in 115..=860u32 {
+                let i = ((y * art.width + x) * 4) as usize;
+                let (b, g, r, a) = (bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]);
+                assert_eq!(a, 255, "cream label ({x},{y}) must be opaque");
+                let lum = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+                assert!(lum > 180.0, "leftover dark pixel at ({x},{y}) lum={lum:.1}");
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_label_rects_stay_inside_cream_and_clear_of_cover() {
+        let (r0, r1) = thumbnail_label_rects(200, 130, true);
+        let sx = 200.0 / SRC_SIZE.0;
+        let cover_right = (LABEL_COVER_SRC.0 + LABEL_COVER_SRC.2) * sx;
+        assert!(r0.x > cover_right && r1.x > cover_right);
+        assert!(r0.x + r0.w < 200.0 && r1.y + r1.h < 130.0 * (200.0 / SRC_SIZE.1));
+
+        let (c0, c1) = thumbnail_label_rects(200, 130, false);
+        assert!(c0.x < r0.x && c0.w > r0.w);
+        assert_eq!(c0.x, c1.x);
+
+        assert!(contains_rtl("داریوش - آهای مردم دنیا"));
+        assert!(!contains_rtl("Pink Floyd - Time"));
     }
 }

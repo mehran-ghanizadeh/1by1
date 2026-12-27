@@ -1,12 +1,17 @@
 package com.onebyone.player
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
+import android.view.WindowManager
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -29,6 +34,7 @@ import com.onebyone.player.data.FolderRepository
 import com.onebyone.player.data.IncomingAudioIntentResolver
 import com.onebyone.player.data.IncomingAudioItem
 import com.onebyone.player.data.FolderScanResult
+import com.onebyone.player.data.StorageRootHelper
 import com.onebyone.player.model.BreadcrumbSegment
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.TrackDetails
@@ -49,6 +55,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var playerController: PlayerController
 
     private var settingsState by mutableStateOf(PlayerSettings())
+    private var cassetteExpandedState by mutableStateOf(false)
+    private var cassetteOrientationLockedState = false
     private var scanResultState by mutableStateOf(
         FolderScanResult(
             currentPathOrUri = "",
@@ -69,6 +77,7 @@ class MainActivity : ComponentActivity() {
     private var deferredIncomingIntent: Intent? = null
     private var revealTrackIdState by mutableStateOf<String?>(null)
     private var revealRequestState by mutableStateOf(0)
+    private var hasAutoRequestedStoragePermission = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -84,29 +93,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val safTreeLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
-            } catch (_: Throwable) {
-                try {
-                    contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
-                } catch (_: Throwable) {
-                }
-            }
-            safStack = emptyList()
-            updateSettings { copy(lastSafTreeUri = uri.toString()) }
-            loadSafFolder(uri.toString(), emptyList())
-        }
-    }
+
 
     private val soundFontPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -145,21 +132,26 @@ class MainActivity : ComponentActivity() {
         folderRepository = FolderRepository(this)
         incomingResolver = IncomingAudioIntentResolver(this)
         settingsState = app.settingsRepository.load()
+        // Restore the view mode of the previous launch before the first frame, so the status/navigation
+        // bar styling (e.g. AMOLED cassette background) is right when launching straight into the cassette.
+        val savedViewMode = app.settingsRepository.loadViewMode()
+        cassetteExpandedState = savedViewMode.cassetteExpanded
+        cassetteOrientationLockedState = savedViewMode.orientationLocked
         hasStoragePermissionState = checkAudioStoragePermission()
 
         playerController = PlayerController(this) { mutator ->
             updateSettings(mutator)
         }
         playerController.initialize(settingsState)
+        // Cold launch: bring back the last track / queue / position, paused (unless the service is still
+        // playing, or an incoming "Open with" intent starts something else).
+        playerController.restoreSavedSessionIfIdle()
 
-        if (settingsState.lastSafTreeUri.isNotBlank()) {
-            loadSafFolder(settingsState.lastSafTreeUri, emptyList())
-        } else {
-            val startPath = settingsState.lastFolderPath.ifBlank { folderRepository.defaultStartDirectory() }
-            loadFileSystemFolder(startPath)
-        }
+        val startPath = settingsState.lastFolderPath.ifBlank { StorageRootHelper.ROOT_ID }
+        loadFileSystemFolder(startPath)
 
-        if (!hasStoragePermissionState) {
+        if (!hasStoragePermissionState && !hasAutoRequestedStoragePermission) {
+            hasAutoRequestedStoragePermission = true
             requestStorageAndNotificationPermissions()
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -180,8 +172,13 @@ class MainActivity : ComponentActivity() {
                 OneByOneThemes.resolve(settingsState.themeName, systemDark)
             }
 
-            LaunchedEffect(activePalette.isDark) {
-                val style = if (activePalette.isDark) {
+            LaunchedEffect(settingsState.lockscreenCassette, playback.isPlaying) {
+                setShowWhenLockedCompat(settingsState.lockscreenCassette && playback.isPlaying)
+            }
+
+            val effectiveDarkBars = activePalette.isDark || (cassetteExpandedState && settingsState.amoledCassetteBg)
+            LaunchedEffect(effectiveDarkBars) {
+                val style = if (effectiveDarkBars) {
                     SystemBarStyle.dark(AndroidColor.TRANSPARENT)
                 } else {
                     SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
@@ -267,18 +264,46 @@ class MainActivity : ComponentActivity() {
                     onSpeedChange = { s -> playerController.setSpeedAndPitch(s, playback.pitch) },
                     onPitchChange = { p -> playerController.setSpeedAndPitch(playback.speed, p) },
                     onResetSpeedPitch = { playerController.setSpeedAndPitch(1.0f, 1.0f) },
-                    onSelectTheme = { name -> updateSettings { copy(themeName = name) } },
+                    onSelectTheme = { name ->
+                        updateSettings { copy(themeName = name) }
+                        playerController.refreshNotificationArtwork()
+                    },
                     onSelectEnglishFont = { font -> updateSettings { copy(englishFont = font) } },
                     onSelectPersianFont = { font -> updateSettings { copy(persianFont = font) } },
                     onUiScaleChange = { scale -> updateSettings { copy(uiScale = scale.coerceIn(0.8f, 1.4f)) } },
-                    onPickSafFolder = { safTreeLauncher.launch(null) },
-                    onResetToMusicFolder = {
+                    onOpenStorageRoot = {
                         updateSettings { copy(lastSafTreeUri = "") }
-                        loadFileSystemFolder(folderRepository.defaultStartDirectory())
+                        loadFileSystemFolder(StorageRootHelper.ROOT_ID)
                     },
                     onRequestStoragePermission = { requestStorageAndNotificationPermissions() },
                     onPickSoundFont = { soundFontPickerLauncher.launch(arrayOf("*/*")) },
-                    onSelectCassetteShell = { name -> updateSettings { copy(cassetteShell = name) } },
+                    onSelectCassetteShell = { name ->
+                        updateSettings { copy(cassetteShell = name) }
+                        playerController.refreshNotificationArtwork()
+                    },
+                    onSelectNotificationArtwork = { mode ->
+                        updateSettings { copy(notificationArtwork = mode) }
+                        playerController.refreshNotificationArtwork()
+                    },
+                    onToggleLockscreenCassette = { enabled ->
+                        updateSettings { copy(lockscreenCassette = enabled) }
+                    },
+                    onToggleAmoledCassetteBg = { enabled ->
+                        updateSettings { copy(amoledCassetteBg = enabled) }
+                    },
+                    onToggleHeadsetAutoPlay = { enabled ->
+                        updateSettings { copy(headsetAutoPlay = enabled) }
+                    },
+                    onExpandedCassetteChanged = { expanded ->
+                        cassetteExpandedState = expanded
+                    },
+                    initialCassetteExpanded = savedViewMode.cassetteExpanded,
+                    initialOrientationLocked = savedViewMode.orientationLocked,
+                    onViewModeChanged = { expanded, locked ->
+                        cassetteExpandedState = expanded
+                        cassetteOrientationLockedState = locked
+                        app.settingsRepository.saveViewMode(expanded, locked)
+                    },
                     onResetSoundFont = {
                         app.soundFontManager.setSoundFontUri("")
                         updateSettings { copy(soundFontUri = "", soundFontName = "") }
@@ -289,10 +314,54 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true &&
+            settingsState.lockscreenCassette &&
+            ::playerController.isInitialized &&
+            playerController.state.value.isPlaying
+        ) {
+            runCatching {
+                startActivity(
+                    Intent(this, LockscreenCassetteActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                )
+            }
+        }
+        val grantedNow = checkAudioStoragePermission()
+        val wasGranted = hasStoragePermissionState
+        hasStoragePermissionState = grantedNow
+        if (grantedNow && !wasGranted) {
+            val deferred = deferredIncomingIntent
+            if (deferred != null) {
+                deferredIncomingIntent = null
+                handleIncomingIntent(deferred, markConsumed = false)
+            } else {
+                val target = scanResultState.currentPathOrUri.ifBlank {
+                    settingsState.lastFolderPath.ifBlank { StorageRootHelper.ROOT_ID }
+                }
+                loadFileSystemFolder(target)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onStop() {
+        // Remember the exact position when the app goes to the background.
+        if (::playerController.isInitialized) playerController.persistPlaybackPosition()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -482,10 +551,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun setShowWhenLockedCompat(show: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(show)
+        } else {
+            @Suppress("DEPRECATION")
+            if (show) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            }
+        }
+    }
+
     private fun updateSettings(mutator: PlayerSettings.() -> PlayerSettings) {
-        val updated = settingsState.mutator()
+        val updated = (application as OneByOneApplication).updateSettings(mutator)
         settingsState = updated
-        (application as OneByOneApplication).settingsRepository.save(updated)
     }
 
     companion object {
@@ -493,22 +574,47 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAudioStoragePermission(): Boolean {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_AUDIO
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
         } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
         }
-        return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun requestStorageAndNotificationPermissions() {
-        val perms = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+                val appIntent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName"),
+                )
+                try {
+                    startActivity(appIntent)
+                } catch (_: Throwable) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    } catch (_: Throwable) {
+                        Toast.makeText(
+                            this,
+                            "Please grant All Files Access in Settings",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            }
         } else {
-            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            permissionLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE))
         }
-        permissionLauncher.launch(perms.toTypedArray())
     }
 }
+
+

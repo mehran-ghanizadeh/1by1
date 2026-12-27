@@ -1,4 +1,6 @@
 use crate::audio::tags::{self, TrackInfo};
+use crate::ui::cassette::CoverThumb;
+use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::Image;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,6 +10,7 @@ pub(crate) struct LoadedTags {
     pub path: PathBuf,
     pub info: TrackInfo,
     pub cover: Option<Arc<Image>>,
+    pub cover_thumb: Option<Arc<CoverThumb>>,
 }
 
 /// The Track Details dialog.
@@ -27,10 +30,28 @@ pub(crate) fn cover_image(bytes: &[u8]) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(format, bytes.to_vec())))
 }
 
+static NEXT_COVER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn decode_cover_thumb(bytes: &[u8]) -> Option<Arc<CoverThumb>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = img.thumbnail(48, 48).to_rgba8();
+    let (width, height) = small.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(Arc::new(CoverThumb {
+        id: NEXT_COVER_ID.fetch_add(1, Ordering::Relaxed),
+        width,
+        height,
+        rgba: small.into_raw(),
+    }))
+}
+
 pub(crate) fn load_tags(path: &Path) -> LoadedTags {
     let info = tags::read_track_info(path);
     let cover = info.cover.as_deref().and_then(cover_image);
-    LoadedTags { path: path.to_path_buf(), info, cover }
+    let cover_thumb = info.cover.as_deref().and_then(decode_cover_thumb);
+    LoadedTags { path: path.to_path_buf(), info, cover, cover_thumb }
 }
 
 /// Label/value rows for the details dialog: (section, rows).

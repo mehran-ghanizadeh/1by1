@@ -3,6 +3,8 @@ package com.onebyone.player.ui.cassette
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 
 /**
  * Static cassette artwork, pre-extracted from frame 0 of 1by1Rust's assets/cassette.gif with the
@@ -34,6 +36,21 @@ class CassetteArt private constructor(
 
     @Volatile
     private var shadowCache: Bitmap? = null
+
+    @Volatile
+    private var shadowImageCache: ImageBitmap? = null
+
+    /** Compose wrappers of the reel sprites, created once so drawing never re-wraps them per frame. */
+    val reelLeftImage: ImageBitmap by lazy(LazyThreadSafetyMode.PUBLICATION) { reelLeft.asImageBitmap() }
+    val reelRightImage: ImageBitmap by lazy(LazyThreadSafetyMode.PUBLICATION) { reelRight.asImageBitmap() }
+
+    /** Compose wrapper of [shadowBitmap], created once and reused for every frame. */
+    fun shadowImage(): ImageBitmap {
+        shadowImageCache?.let { return it }
+        val img = shadowBitmap().asImageBitmap()
+        shadowImageCache = img
+        return img
+    }
 
     /** Cached tinted shell for [hue] and [shellColor] (built on first use; call off the main thread). */
     @Synchronized
@@ -157,6 +174,18 @@ class CassetteArt private constructor(
                 ?: error("cannot decode $name")
         }
 
+        @Volatile
+        private var cachedInstance: CassetteArt? = null
+
+        /** Returns the process-wide cached [CassetteArt], loading it once off the main thread. */
+        fun getOrLoad(context: Context): CassetteArt? {
+            cachedInstance?.let { return it }
+            return synchronized(this) {
+                cachedInstance?.let { return@synchronized it }
+                load(context.applicationContext)?.also { cachedInstance = it }
+            }
+        }
+
         /** Loads the artwork (call off the main thread). Returns null if assets are missing. */
         fun load(context: Context): CassetteArt? = try {
             val shell = decode(context, "cassette_shell.png")
@@ -185,3 +214,4 @@ class CassetteArt private constructor(
         }
     }
 }
+

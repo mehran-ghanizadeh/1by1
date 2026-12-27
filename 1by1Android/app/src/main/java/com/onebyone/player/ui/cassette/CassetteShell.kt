@@ -103,7 +103,7 @@ class CassetteShellTracker {
                 if (pref == CassetteShellColor.Random) {
                     val previous = if (track != null || prevShell == null) shell else prevShell
                     // The very first load has no previous track: avoid repeating the initial Slate.
-                    val next = CassetteShellColor.randomForTrack(previous, random)
+                    val next = TrackColorHash.randomShell(TrackColorHash.trackColorHash(TrackColorHash.fileNameOf(path) ?: path))
                     prevShell = shell
                     changed = next != shell
                     shell = next

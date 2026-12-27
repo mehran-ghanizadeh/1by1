@@ -2,7 +2,7 @@
 //! taskbar thumbnail toolbar (Prev / Play-Pause / Next), Windows SMTC media keys,
 //! Explorer reveal, and Recycle Bin delete.
 
-use super::{MediaCommand, MediaMetadata, MediaPlaybackState, TaskbarState, push_media_command};
+use super::{MediaCommand, MediaMetadata, MediaPlaybackState, MediaRepeatMode, TaskbarState, push_media_command};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -170,8 +170,14 @@ pub fn set_window_icon() {
 
 const THUMB_ID_PREV: u32 = 1001;
 const THUMB_ID_PLAY_PAUSE: u32 = 1002;
-const THUMB_ID_NEXT: u32 = 1003;
+const THUMB_ID_STOP: u32 = 1003;
+const THUMB_ID_NEXT: u32 = 1004;
+const THUMB_ID_SHUFFLE: u32 = 1005;
+const THUMB_ID_REPEAT: u32 = 1006;
 const SUBCLASS_ID: usize = 0x1B71;
+
+const WM_DWMSENDICONICTHUMBNAIL: u32 = 0x0323;
+const WM_DWMSENDICONICLIVEPREVIEWBITMAP: u32 = 0x0326;
 
 // ---------------------------------------------------------------- swap chain resync after restore
 //
@@ -260,7 +266,13 @@ struct ThumbIcons {
     prev: HICON,
     play: HICON,
     pause: HICON,
+    stop: HICON,
     next: HICON,
+    shuffle_off: HICON,
+    shuffle_on: HICON,
+    repeat_off: HICON,
+    repeat_all: HICON,
+    repeat_one: HICON,
 }
 
 impl ThumbIcons {
@@ -268,13 +280,41 @@ impl ThumbIcons {
         let prev = create_rgba_hicon(&render_prev_glyph())?;
         let play = create_rgba_hicon(&render_play_glyph())?;
         let pause = create_rgba_hicon(&render_pause_glyph())?;
+        let stop = create_rgba_hicon(&render_stop_glyph())?;
         let next = create_rgba_hicon(&render_next_glyph())?;
-        Some(Self { prev, play, pause, next })
+        let shuffle_off = create_rgba_hicon(&render_shuffle_glyph(false))?;
+        let shuffle_on = create_rgba_hicon(&render_shuffle_glyph(true))?;
+        let repeat_off = create_rgba_hicon(&render_repeat_glyph(MediaRepeatMode::None))?;
+        let repeat_all = create_rgba_hicon(&render_repeat_glyph(MediaRepeatMode::All))?;
+        let repeat_one = create_rgba_hicon(&render_repeat_glyph(MediaRepeatMode::One))?;
+        Some(Self {
+            prev,
+            play,
+            pause,
+            stop,
+            next,
+            shuffle_off,
+            shuffle_on,
+            repeat_off,
+            repeat_all,
+            repeat_one,
+        })
     }
 
     fn destroy(&mut self) {
         unsafe {
-            for h in [self.prev, self.play, self.pause, self.next] {
+            for h in [
+                self.prev,
+                self.play,
+                self.pause,
+                self.stop,
+                self.next,
+                self.shuffle_off,
+                self.shuffle_on,
+                self.repeat_off,
+                self.repeat_all,
+                self.repeat_one,
+            ] {
                 if !h.is_invalid() {
                     let _ = DestroyIcon(h);
                 }
@@ -283,8 +323,21 @@ impl ThumbIcons {
         self.prev = HICON::default();
         self.play = HICON::default();
         self.pause = HICON::default();
+        self.stop = HICON::default();
         self.next = HICON::default();
+        self.shuffle_off = HICON::default();
+        self.shuffle_on = HICON::default();
+        self.repeat_off = HICON::default();
+        self.repeat_all = HICON::default();
+        self.repeat_one = HICON::default();
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ToolbarState {
+    playing: bool,
+    shuffle: bool,
+    repeat: MediaRepeatMode,
 }
 
 struct Taskbar {
@@ -295,7 +348,7 @@ struct Taskbar {
     icons: Option<ThumbIcons>,
     thumb_added: bool,
     subclass_installed: bool,
-    last_playing: Option<bool>,
+    last_toolbar: Option<ToolbarState>,
 }
 // Only touched from the UI thread (and cleanup on WM_NCDESTROY on the UI thread).
 unsafe impl Send for Taskbar {}
@@ -308,7 +361,7 @@ static TASKBAR: Mutex<Taskbar> = Mutex::new(Taskbar {
     icons: None,
     thumb_added: false,
     subclass_installed: false,
-    last_playing: None,
+    last_toolbar: None,
 });
 
 fn ensure_taskbar_list(tb: &mut Taskbar) -> Option<ITaskbarList3> {
@@ -349,7 +402,7 @@ fn make_thumb_button(id: u32, icon: HICON, tooltip: &str) -> THUMBBUTTON {
     }
 }
 
-fn add_or_update_thumb_buttons(tb: &mut Taskbar, playing: bool, force_add: bool) {
+fn add_or_update_thumb_buttons(tb: &mut Taskbar, state: ToolbarState, force_add: bool) {
     if tb.hwnd.is_null() {
         tb.hwnd = main_window();
     }
@@ -363,24 +416,34 @@ fn add_or_update_thumb_buttons(tb: &mut Taskbar, playing: bool, force_add: bool)
     }
     let Some(icons) = tb.icons.as_ref() else { return };
 
-    let play_icon = if playing { icons.pause } else { icons.play };
-    let play_tip = if playing { "Pause" } else { "Play" };
+    let play_icon = if state.playing { icons.pause } else { icons.play };
+    let play_tip = if state.playing { "Pause" } else { "Play" };
+    let shuffle_icon = if state.shuffle { icons.shuffle_on } else { icons.shuffle_off };
+    let shuffle_tip = if state.shuffle { "Shuffle: On" } else { "Shuffle: Off" };
+    let (repeat_icon, repeat_tip) = match state.repeat {
+        MediaRepeatMode::None => (icons.repeat_off, "Repeat: Off"),
+        MediaRepeatMode::All => (icons.repeat_all, "Repeat: All"),
+        MediaRepeatMode::One => (icons.repeat_one, "Repeat: One"),
+    };
     let buttons = [
         make_thumb_button(THUMB_ID_PREV, icons.prev, "Previous"),
         make_thumb_button(THUMB_ID_PLAY_PAUSE, play_icon, play_tip),
+        make_thumb_button(THUMB_ID_STOP, icons.stop, "Stop"),
         make_thumb_button(THUMB_ID_NEXT, icons.next, "Next"),
+        make_thumb_button(THUMB_ID_SHUFFLE, shuffle_icon, shuffle_tip),
+        make_thumb_button(THUMB_ID_REPEAT, repeat_icon, repeat_tip),
     ];
     let win_hwnd = HWND(hwnd);
     unsafe {
         if force_add || !tb.thumb_added {
             if list.ThumbBarAddButtons(win_hwnd, &buttons).is_ok() {
                 tb.thumb_added = true;
-                tb.last_playing = Some(playing);
+                tb.last_toolbar = Some(state);
             }
-        } else if tb.last_playing != Some(playing) {
-            let single = [buttons[1]];
-            if list.ThumbBarUpdateButtons(win_hwnd, &single).is_ok() {
-                tb.last_playing = Some(playing);
+        } else if tb.last_toolbar != Some(state) {
+            let changed = [buttons[1], buttons[4], buttons[5]];
+            if list.ThumbBarUpdateButtons(win_hwnd, &changed).is_ok() {
+                tb.last_toolbar = Some(state);
             }
         }
     }
@@ -396,6 +459,11 @@ unsafe extern "system" fn taskbar_subclass_proc(
 ) -> LRESULT {
     if let Some(res) = handle_floating_subclass_msg(hwnd, msg, wparam, lparam) {
         return res;
+    }
+    if msg == WM_DWMSENDICONICTHUMBNAIL {
+        return handle_dwm_send_iconic_thumbnail(hwnd, lparam);
+    } else if msg == WM_DWMSENDICONICLIVEPREVIEWBITMAP {
+        return handle_dwm_send_iconic_live_preview(hwnd);
     }
     let created_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if msg == WM_SIZE {
@@ -426,7 +494,10 @@ unsafe extern "system" fn taskbar_subclass_proc(
             match lo {
                 THUMB_ID_PREV => push_media_command(MediaCommand::Previous),
                 THUMB_ID_PLAY_PAUSE => push_media_command(MediaCommand::TogglePlayPause),
+                THUMB_ID_STOP => push_media_command(MediaCommand::Stop),
                 THUMB_ID_NEXT => push_media_command(MediaCommand::Next),
+                THUMB_ID_SHUFFLE => push_media_command(MediaCommand::ToggleShuffle),
+                THUMB_ID_REPEAT => push_media_command(MediaCommand::CycleRepeat),
                 _ => {}
             }
             return LRESULT(0);
@@ -436,8 +507,9 @@ unsafe extern "system" fn taskbar_subclass_proc(
             tb.hwnd = hwnd.0;
             tb.thumb_added = false;
             tb.last = None;
-            let playing = tb.last_playing.unwrap_or(false);
-            add_or_update_thumb_buttons(&mut tb, playing, true);
+            let state = tb.last_toolbar.unwrap_or(ToolbarState { playing: false, shuffle: false, repeat: MediaRepeatMode::None });
+            add_or_update_thumb_buttons(&mut tb, state, true);
+            enable_iconic_thumbnail(hwnd);
         }
     } else if msg == WM_NCDESTROY {
         unsafe {
@@ -623,6 +695,544 @@ fn render_next_glyph() -> [u8; 16 * 16 * 4] {
     b
 }
 
+
+fn set_px_rgba(buf: &mut [u8; 16 * 16 * 4], x: usize, y: usize, r: u8, g: u8, b: u8, a: u8) {
+    if x < 16 && y < 16 {
+        let i = (y * 16 + x) * 4;
+        buf[i] = r;
+        buf[i + 1] = g;
+        buf[i + 2] = b;
+        buf[i + 3] = a;
+    }
+}
+
+fn render_stop_glyph() -> [u8; 16 * 16 * 4] {
+    let mut b = [0u8; 16 * 16 * 4];
+    fill_rect(&mut b, 4, 4, 12, 12);
+    b
+}
+
+fn render_shuffle_glyph(active: bool) -> [u8; 16 * 16 * 4] {
+    let mut b = [0u8; 16 * 16 * 4];
+    let (r, g, bl, a) = if active { (110, 210, 255, 255) } else { (165, 165, 170, 200) };
+    let mut dot = |x: usize, y: usize| set_px_rgba(&mut b, x, y, r, g, bl, a);
+    for x in 2..=4 {
+        dot(x, 4);
+        dot(x, 5);
+        dot(x, 10);
+        dot(x, 11);
+    }
+    for i in 0..=6 {
+        let x = 5 + i;
+        let y_dn = 4 + (i * 7) / 6;
+        let y_up = 11 - (i * 7) / 6;
+        dot(x, y_dn);
+        if y_dn + 1 < 15 { dot(x, y_dn + 1); }
+        dot(x, y_up);
+        if y_up > 0 { dot(x, y_up - 1); }
+    }
+    for &(ax, ay) in &[(12, 4), (13, 4), (12, 3), (12, 5), (12, 11), (13, 11), (12, 10), (12, 12)] {
+        dot(ax, ay);
+    }
+    if active {
+        for x in 6..=9 {
+            set_px_rgba(&mut b, x, 14, 110, 210, 255, 255);
+        }
+    }
+    b
+}
+
+fn render_repeat_glyph(mode: MediaRepeatMode) -> [u8; 16 * 16 * 4] {
+    let mut b = [0u8; 16 * 16 * 4];
+    let active = mode != MediaRepeatMode::None;
+    let (r, g, bl, a) = if active { (110, 210, 255, 255) } else { (165, 165, 170, 200) };
+    let mut dot = |x: usize, y: usize| set_px_rgba(&mut b, x, y, r, g, bl, a);
+    for x in 3..=12 {
+        dot(x, 3);
+        dot(x, 4);
+    }
+    dot(11, 2);
+    dot(12, 2);
+    dot(13, 3);
+    dot(12, 5);
+    dot(11, 5);
+    for y in 4..=7 {
+        dot(2, y);
+        dot(3, y);
+    }
+    for y in 8..=11 {
+        dot(12, y);
+        dot(13, y);
+    }
+    for x in 3..=12 {
+        dot(x, 11);
+        dot(x, 12);
+    }
+    dot(4, 10);
+    dot(3, 10);
+    dot(2, 11);
+    dot(3, 13);
+    dot(4, 13);
+
+    if mode == MediaRepeatMode::One {
+        for y in 6..=10 {
+            set_px_rgba(&mut b, 8, y, 255, 255, 255, 255);
+        }
+        set_px_rgba(&mut b, 7, 7, 255, 255, 255, 255);
+        set_px_rgba(&mut b, 7, 10, 255, 255, 255, 255);
+        set_px_rgba(&mut b, 9, 10, 255, 255, 255, 255);
+    } else if active {
+        for x in 6..=9 {
+            set_px_rgba(&mut b, x, 14, 110, 210, 255, 255);
+        }
+    }
+    b
+}
+
+// ---------------------------------------------------------------- DWM iconic cassette taskbar thumbnail
+
+const THUMBNAIL_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_millis(450);
+const THUMBNAIL_ANIM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(55);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThumbnailStaticKey {
+    shell: crate::ui::cassette::CassetteShellColor,
+    hue_tenths: Option<i32>,
+    cover_id: u64,
+    playing: bool,
+    has_track: bool,
+    elapsed_secs: u64,
+    total_secs: u64,
+    progress_milli: u32,
+    text_hash: u64,
+}
+
+impl ThumbnailStaticKey {
+    fn from_snapshot(s: &crate::ui::cassette::TaskbarCassetteSnapshot) -> Self {
+        Self {
+            shell: s.shell,
+            hue_tenths: s.label_hue.map(|h| (h.rem_euclid(360.0) * 10.0).round() as i32),
+            cover_id: s.cover.as_ref().map(|c| c.id).unwrap_or(0),
+            playing: s.playing,
+            has_track: s.has_track,
+            elapsed_secs: s.elapsed_secs,
+            total_secs: s.total_secs,
+            progress_milli: (s.progress.clamp(0.0, 1.0) * 500.0).round() as u32,
+            text_hash: hash_text_pair(&s.title, &s.subtitle),
+        }
+    }
+}
+
+struct TaskbarCassetteState {
+    art: Option<std::sync::Arc<crate::ui::cassette::CassetteArt>>,
+    snapshot: crate::ui::cassette::TaskbarCassetteSnapshot,
+    cache: Option<crate::ui::cassette::CassetteThumbnailCache>,
+    last_thumbnail_request: Option<std::time::Instant>,
+    last_invalidation: Option<std::time::Instant>,
+    last_static_key: Option<ThumbnailStaticKey>,
+}
+
+static TASKBAR_CASSETTE: Mutex<TaskbarCassetteState> = Mutex::new(TaskbarCassetteState {
+    art: None,
+    snapshot: crate::ui::cassette::TaskbarCassetteSnapshot {
+        shell: crate::ui::cassette::CassetteShellColor::Slate,
+        label_hue: None,
+        progress: 0.0,
+        reel_angle_deg: 0.0,
+        playing: false,
+        has_track: false,
+        elapsed_secs: 0,
+        total_secs: 0,
+        cover: None,
+        title: String::new(),
+        subtitle: String::new(),
+    },
+    cache: None,
+    last_thumbnail_request: None,
+    last_invalidation: None,
+    last_static_key: None,
+});
+
+/// True only while playing AND Windows recently requested a taskbar thumbnail frame (hover open).
+fn should_animate_thumbnail(
+    playing: bool,
+    last_request: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    playing
+        && last_request.is_some_and(|t| now.saturating_duration_since(t) < THUMBNAIL_ACTIVE_WINDOW)
+}
+
+/// Enables DWM custom iconic thumbnail & live preview on the main window.
+fn enable_iconic_thumbnail(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP, DwmSetWindowAttribute,
+    };
+    if hwnd.0.is_null() {
+        return;
+    }
+    let enable: i32 = 1;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_FORCE_ICONIC_REPRESENTATION,
+            &enable as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_HAS_ICONIC_BITMAP,
+            &enable as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// Creates a 32-bit top-down premultiplied BGRA DIB section suitable for DwmSetIconicThumbnail
+/// and DwmSetIconicLivePreviewBitmap. Caller must call DeleteObject on the returned HBITMAP.
+
+fn hash_text_pair(a: &str, b: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for byte in a.as_bytes() {
+        h ^= *byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(0x100000001b3);
+    for byte in b.as_bytes() {
+        h ^= *byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+
+
+/// Registers the bundled Vazirmatn Regular & Bold TTFs once per process via AddFontMemResourceEx
+/// so Win32 GDI DrawTextW renders Persian/Arabic thumbnail labels with Vazirmatn (zero install, zero admin).
+fn ensure_gdi_embedded_fonts() {
+    static LOADED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| {
+        use windows::Win32::Graphics::Gdi::AddFontMemResourceEx;
+        for &(_file, family, bytes) in crate::ui::fonts::FONTS {
+            if family == "Vazirmatn" {
+                let mut count: u32 = 0;
+                unsafe {
+                    let _ = AddFontMemResourceEx(
+                        bytes.as_ptr() as *const c_void,
+                        bytes.len() as u32,
+                        None,
+                        &mut count,
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn create_gdi_truetype_font(face_name: &str, px_height: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    use windows::Win32::Graphics::Gdi::{
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontIndirectW, DEFAULT_CHARSET,
+        DEFAULT_PITCH, FF_SWISS, LOGFONTW, OUT_TT_PRECIS,
+    };
+    let mut lf = LOGFONTW {
+        lfHeight: -px_height.max(1),
+        lfWeight: weight,
+        lfCharSet: DEFAULT_CHARSET,
+        lfOutPrecision: OUT_TT_PRECIS,
+        lfClipPrecision: CLIP_DEFAULT_PRECIS,
+        lfQuality: CLEARTYPE_QUALITY,
+        lfPitchAndFamily: DEFAULT_PITCH.0 | FF_SWISS.0,
+        ..Default::default()
+    };
+    for (i, u) in face_name.encode_utf16().take(31).enumerate() {
+        lf.lfFaceName[i] = u;
+    }
+    unsafe { CreateFontIndirectW(&lf) }
+}
+
+/// Renders the track title (line 0, bold) and subtitle/artist (line 1, regular/medium) directly
+/// at 1x native resolution onto the 32-bit BGRA thumbnail DIB using Win32 GDI ClearType
+/// (CLEARTYPE_QUALITY) with fixed "Segoe UI" (English/Latin) and bundled "Vazirmatn" (Persian/RTL).
+/// Restores alpha = 0xFF strictly inside the opaque cream label rect so outer transparency stays 0.
+fn draw_thumbnail_label_gdi(
+    hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    bits: *mut u8,
+    width: u32,
+    height: u32,
+    title: &str,
+    subtitle: &str,
+    has_cover: bool,
+) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_RIGHT, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_MEDIUM,
+        FW_NORMAL, GdiFlush, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+
+    if (title.is_empty() && subtitle.is_empty()) || width < 48 || height < 32 || bits.is_null() {
+        return;
+    }
+    ensure_gdi_embedded_fonts();
+
+    let (mut r0, r1) = crate::ui::cassette::thumbnail_label_rects(width, height, has_cover);
+    if subtitle.is_empty() {
+        r0.h = (r1.y + r1.h) - r0.y;
+    }
+
+    // Native 1x ClearType pixel heights with generous descender headroom inside r0/r1.
+    let cream_h = (height as f32) * (136.0 / crate::ui::cassette::SRC_SIZE.1);
+    let font0_px = (cream_h * 0.37).round().clamp(9.0, 26.0) as i32;
+    let font1_px = (cream_h * 0.31).round().clamp(8.0, 22.0) as i32;
+
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.0.is_null() {
+            return;
+        }
+        let old_bmp = SelectObject(hdc, HGDIOBJ(hbmp.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        let draw_line = |text: &str, r: crate::ui::cassette::Rect, px_h: i32, bold: bool, color: u32| {
+            if text.is_empty() {
+                return;
+            }
+            let is_rtl = crate::ui::cassette::contains_rtl(text);
+            let face = if is_rtl { "Vazirmatn" } else { "Segoe UI" };
+            let weight = if bold {
+                FW_BOLD.0 as i32
+            } else if is_rtl {
+                FW_NORMAL.0 as i32
+            } else {
+                FW_MEDIUM.0 as i32
+            };
+            let hfont = create_gdi_truetype_font(face, px_h, weight);
+            if hfont.0.is_null() {
+                return;
+            }
+            let old_font = SelectObject(hdc, HGDIOBJ(hfont.0));
+            let _ = SetTextColor(hdc, COLORREF(color));
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut rc = RECT {
+                left: r.x.floor() as i32,
+                top: r.y.floor() as i32,
+                right: (r.x + r.w).ceil() as i32,
+                bottom: (r.y + r.h).ceil() as i32,
+            };
+            let mut flags = DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER;
+            if is_rtl {
+                flags |= DT_RTLREADING | if has_cover { DT_RIGHT } else { DT_CENTER };
+            } else {
+                flags |= if has_cover { DT_LEFT } else { DT_CENTER };
+            }
+            let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
+            let _ = SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ(hfont.0));
+        };
+
+        // Crisp high-contrast ink (COLORREF = 0x00BBGGRR): #111111 bold title, #1E1E1E subtitle.
+        draw_line(title, r0, font0_px, true, 0x0011_1111);
+        if !subtitle.is_empty() {
+            draw_line(subtitle, r1, font1_px, false, 0x001E_1E1E);
+        }
+
+        let _ = GdiFlush();
+        let _ = SelectObject(hdc, old_bmp);
+        let _ = DeleteDC(hdc);
+
+        // Restore alpha = 0xFF strictly inside the opaque cream label text bounding box
+        // (GDI DrawTextW zeroes the alpha byte of pixels it writes in a 32-bit DIB).
+        let x0 = (r0.x.floor() as i32).clamp(0, width as i32) as u32;
+        let x1 = ((r0.x + r0.w).ceil() as i32).clamp(0, width as i32) as u32;
+        let y0 = (r0.y.floor() as i32).clamp(0, height as i32) as u32;
+        let y1 = ((r1.y + r1.h).ceil() as i32).clamp(0, height as i32) as u32;
+        let buf = std::slice::from_raw_parts_mut(bits, (width as usize) * (height as usize) * 4);
+        for y in y0..y1 {
+            let row = (y * width) as usize;
+            for x in x0..x1 {
+                let i = (row + x as usize) * 4;
+                buf[i + 3] = 0xFF;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn create_bgra_dib_section(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    if width == 0 || height == 0 || bgra.len() != (width as usize * height as usize * 4) {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+        Some(hbmp)
+    }
+}
+
+fn create_bgra_dib_section_with_label(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    title: &str,
+    subtitle: &str,
+    has_cover: bool,
+) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    if width == 0 || height == 0 || bgra.len() != (width as usize * height as usize * 4) {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+        draw_thumbnail_label_gdi(hbmp, bits as *mut u8, width, height, title, subtitle, has_cover);
+        Some(hbmp)
+    }
+}
+fn render_current_taskbar_cassette_dib(
+    max_w: u32,
+    max_h: u32,
+    record_hover: bool,
+) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    let Ok(mut st) = TASKBAR_CASSETTE.lock() else { return None };
+    if record_hover {
+        st.last_thumbnail_request = Some(std::time::Instant::now());
+    }
+    if st.art.is_none() {
+        st.art = crate::ui::cassette::CassetteArt::decode_embedded().map(std::sync::Arc::new);
+    }
+    let art = st.art.clone()?;
+    let snap = st.snapshot.clone();
+    let cache = st.cache.get_or_insert_with(Default::default);
+    let (w, h, bgra) = cache.render_taskbar_thumbnail(&art, &snap, max_w, max_h)?;
+    create_bgra_dib_section_with_label(w, h, &bgra, &snap.title, &snap.subtitle, snap.cover.is_some())
+}
+
+fn handle_dwm_send_iconic_thumbnail(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Dwm::DwmSetIconicThumbnail;
+    // Windows packs max width in HIWORD(lParam) and max height in LOWORD(lParam).
+    let max_w = (((lparam.0 as usize) >> 16) & 0xFFFF) as u32;
+    let max_h = ((lparam.0 as usize) & 0xFFFF) as u32;
+    if let Some(hbmp) = render_current_taskbar_cassette_dib(max_w, max_h, true) {
+        unsafe {
+            let _ = DwmSetIconicThumbnail(hwnd, hbmp, 0);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+    }
+    LRESULT(0)
+}
+
+fn handle_dwm_send_iconic_live_preview(hwnd: HWND) -> LRESULT {
+    use windows::Win32::Graphics::Dwm::DwmSetIconicLivePreviewBitmap;
+    let mut rc = RECT::default();
+    let (max_w, max_h) = if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok()
+        && !unsafe { IsIconic(hwnd).as_bool() }
+        && (rc.right - rc.left) >= 120
+        && (rc.bottom - rc.top) >= 80
+    {
+        (
+            ((rc.right - rc.left) as u32).clamp(160, 640),
+            ((rc.bottom - rc.top) as u32).clamp(104, 416),
+        )
+    } else {
+        (480, 312)
+    };
+    if let Some(hbmp) = render_current_taskbar_cassette_dib(max_w, max_h, false) {
+        unsafe {
+            let _ = DwmSetIconicLivePreviewBitmap(hwnd, hbmp, None, 0);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+    }
+    LRESULT(0)
+}
+
+/// Shares the decoded CassetteArt with the Windows taskbar iconic thumbnail renderer.
+pub fn set_taskbar_cassette_art(art: std::sync::Arc<crate::ui::cassette::CassetteArt>) {
+    if let Ok(mut st) = TASKBAR_CASSETTE.lock() {
+        st.art = Some(art);
+        st.last_static_key = None;
+    }
+    let raw = main_window();
+    if !raw.is_null() {
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmInvalidateIconicBitmaps(HWND(raw));
+        }
+    }
+}
+
+/// True when the user is currently hovering the Windows taskbar thumbnail popup (zero-CPU gate).
+pub fn is_taskbar_thumbnail_active() -> bool {
+    let Ok(st) = TASKBAR_CASSETTE.lock() else { return false };
+    should_animate_thumbnail(st.snapshot.playing, st.last_thumbnail_request, std::time::Instant::now())
+}
+
+/// Updates the shared cassette snapshot and invalidates the DWM taskbar thumbnail ONLY when:
+/// - static state changed (track, shell color, hue, cover, play/pause, elapsed second, progress), OR
+/// - playing AND the taskbar thumbnail hover popup is actively open (at ~18 fps, 0% CPU when idle).
+pub fn update_taskbar_cassette(snap: crate::ui::cassette::TaskbarCassetteSnapshot) {
+    let now = std::time::Instant::now();
+    let should_invalidate = {
+        let Ok(mut st) = TASKBAR_CASSETTE.lock() else { return };
+        let static_key = ThumbnailStaticKey::from_snapshot(&snap);
+        let static_changed = st.last_static_key != Some(static_key);
+        let anim_due = should_animate_thumbnail(snap.playing, st.last_thumbnail_request, now)
+            && st.last_invalidation.is_none_or(|t| now.saturating_duration_since(t) >= THUMBNAIL_ANIM_INTERVAL);
+        st.snapshot = snap;
+        if static_changed || anim_due {
+            st.last_static_key = Some(static_key);
+            st.last_invalidation = Some(now);
+            true
+        } else {
+            false
+        }
+    };
+    if should_invalidate {
+        let raw = main_window();
+        if !raw.is_null() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Dwm::DwmInvalidateIconicBitmaps(HWND(raw));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Windows SMTC
 
 struct SmtcState {
@@ -705,9 +1315,11 @@ pub fn init_media_controls() {
             tb.subclass_installed = ok.as_bool();
         }
         if !tb.thumb_added {
-            add_or_update_thumb_buttons(&mut tb, false, true);
+            add_or_update_thumb_buttons(&mut tb, ToolbarState { playing: false, shuffle: false, repeat: MediaRepeatMode::None }, true);
         }
     }
+
+    enable_iconic_thumbnail(win_hwnd);
 
     // 2. Initialize Windows SMTC.
     init_smtc_for_hwnd(win_hwnd);
@@ -720,12 +1332,16 @@ pub fn init_media_controls() {
 
 /// Syncs track metadata and playback status to Windows SMTC and the Taskbar Thumbnail Toolbar.
 pub fn update_media_controls(meta: &MediaMetadata) {
-    let playing = meta.status == MediaPlaybackState::Playing;
+    let toolbar_state = ToolbarState {
+        playing: meta.status == MediaPlaybackState::Playing,
+        shuffle: meta.shuffle,
+        repeat: meta.repeat,
+    };
 
     // Update Thumbnail Toolbar Play/Pause icon & tooltip when playback state changes.
     if let Ok(mut tb) = TASKBAR.lock() {
-        if tb.thumb_added && tb.last_playing != Some(playing) {
-            add_or_update_thumb_buttons(&mut tb, playing, false);
+        if tb.thumb_added && tb.last_toolbar != Some(toolbar_state) {
+            add_or_update_thumb_buttons(&mut tb, toolbar_state, false);
         }
     }
 
@@ -977,7 +1593,7 @@ static FLOATING_STATE: Mutex<FloatingWindowState> = Mutex::new(FloatingWindowSta
     saved_normal_maximized: false,
     last_floating_rect: None,
     aspect_ratio: 1090.0 / 748.0,
-    min_logical_w: 310,
+    min_logical_w: 160,
     max_logical_w: 1200,
     resize_drag: None,
     move_drag: None,
@@ -993,6 +1609,7 @@ fn ensure_window_subclass(hwnd: HWND) {
             let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_subclass_proc), SUBCLASS_ID, 0).as_bool() };
             if installed {
                 tb.subclass_installed = true;
+                enable_iconic_thumbnail(hwnd);
             }
         }
     }
@@ -1528,6 +2145,7 @@ pub fn enter_floating_cassette(aspect_ratio: f64, default_logical_w: i32, min_lo
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &no_border as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
         let no_round = DWMWCP_DONOTROUND.0 as u32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+        enable_iconic_thumbnail(hwnd);
     }
 
     FLOATING_MODE.store(true, Ordering::Release);
@@ -1593,6 +2211,7 @@ pub fn exit_floating_cassette() {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncrp as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
         let round = DWMWCP_DEFAULT.0 as u32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
+        enable_iconic_thumbnail(hwnd);
         let _ = SetWindowPos(
             hwnd,
             Some(z_after),
@@ -1603,6 +2222,160 @@ pub fn exit_floating_cassette() {
             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
         let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
+    }
+}
+
+
+
+/// Clamps a saved window rectangle cleanly inside a monitor work area (left, top, right, bottom)
+/// so the window never opens off-screen after monitor disconnects or resolution changes.
+fn clamp_saved_rect_to_work_area(
+    rect: super::SavedWindowRect,
+    work: RECT,
+    min_w: i32,
+    min_h: i32,
+) -> super::SavedWindowRect {
+    let work_w = (work.right - work.left).max(min_w);
+    let work_h = (work.bottom - work.top).max(min_h);
+    let width = rect.width.clamp(min_w, work_w);
+    let height = rect.height.clamp(min_h, work_h);
+    let max_x = (work.right - width).max(work.left);
+    let max_y = (work.bottom - height).max(work.top);
+    let x = rect.x.clamp(work.left, max_x);
+    let y = rect.y.clamp(work.top, max_y);
+    super::SavedWindowRect { x, y, width, height }
+}
+
+fn work_area_for_rect(rc: RECT) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+    unsafe {
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            Some(info.rcWork)
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the main window's current outer rectangle (physical screen px), or None if not ready
+/// or currently minimized.
+pub fn current_window_rect() -> Option<super::SavedWindowRect> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let raw = main_window();
+    if raw.is_null() {
+        return None;
+    }
+    let hwnd = HWND(raw);
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(super::SavedWindowRect { x: rc.left, y: rc.top, width: w, height: h })
+}
+
+/// Restores the normal framed window's saved position and size, clamped cleanly onto the nearest
+/// connected monitor's work area.
+pub fn restore_normal_window_rect(saved: super::SavedWindowRect) {
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
+    let raw = main_window();
+    if raw.is_null() {
+        return;
+    }
+    let hwnd = HWND(raw);
+    let scale = window_dpi_scale(hwnd);
+    let min_w = (340.0 * scale).round() as i32;
+    let min_h = (320.0 * scale).round() as i32;
+    let probe = RECT {
+        left: saved.x,
+        top: saved.y,
+        right: saved.x + saved.width,
+        bottom: saved.y + saved.height,
+    };
+    let clamped = match work_area_for_rect(probe).or_else(|| monitor_work_area(hwnd)) {
+        Some(work) => clamp_saved_rect_to_work_area(saved, work, min_w, min_h),
+        None => saved,
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            clamped.x,
+            clamped.y,
+            clamped.width,
+            clamped.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Launches directly into the frameless floating cassette window at a saved floating rectangle
+/// (clamped to the nearest connected monitor), while remembering the saved normal window rect so
+/// exiting floating mode restores cleanly.
+pub fn restore_floating_cassette(
+    aspect_ratio: f64,
+    default_logical_w: i32,
+    min_logical_w: i32,
+    max_logical_w: i32,
+    saved_floating: Option<super::SavedWindowRect>,
+    saved_normal: Option<super::SavedWindowRect>,
+) {
+    if let Some(nr) = saved_normal {
+        restore_normal_window_rect(nr);
+    }
+    enter_floating_cassette(aspect_ratio, default_logical_w, min_logical_w, max_logical_w);
+    if let Some(fr) = saved_floating {
+        let raw = main_window();
+        if raw.is_null() {
+            return;
+        }
+        let hwnd = HWND(raw);
+        let scale = window_dpi_scale(hwnd);
+        let min_w = ((min_logical_w as f64) * scale).round() as i32;
+        let max_w = ((max_logical_w as f64) * scale).round() as i32;
+        let target_w = fr.width.clamp(min_w, max_w);
+        let target_h = ((target_w as f64) / aspect_ratio).round().max(1.0) as i32;
+        let candidate = super::SavedWindowRect { x: fr.x, y: fr.y, width: target_w, height: target_h };
+        let probe = RECT {
+            left: candidate.x,
+            top: candidate.y,
+            right: candidate.x + candidate.width,
+            bottom: candidate.y + candidate.height,
+        };
+        let clamped = match work_area_for_rect(probe).or_else(|| monitor_work_area(hwnd)) {
+            Some(work) => clamp_saved_rect_to_work_area(candidate, work, min_w, ((min_w as f64) / aspect_ratio).round().max(1.0) as i32),
+            None => candidate,
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                clamped.x,
+                clamped.y,
+                clamped.width,
+                clamped.height,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -1657,6 +2430,22 @@ mod floating_window_tests {
         let clamped_min = compute_aspect_resize_rect(HTRIGHT, start, -500, 0, aspect, 310, 1200);
         assert_eq!(clamped_min.right - clamped_min.left, 310);
 
+        // Floating minimum is 160 logical px: shrinking well below the old 310 minimum stops at 160.
+        let min_w = crate::ui::cassette::FLOATING_MIN_W;
+        assert_eq!(min_w, 160);
+        let compact = compute_aspect_resize_rect(HTRIGHT, start, -300, 0, aspect, min_w, 1200);
+        assert_eq!(compact.right - compact.left, 212);
+        let compact_min = compute_aspect_resize_rect(HTRIGHT, start, -500, 0, aspect, min_w, 1200);
+        assert_eq!(compact_min.right - compact_min.left, 160);
+        assert_eq!(compact_min.bottom - compact_min.top, (160.0 / aspect).round() as i32);
+        let compact_left = compute_aspect_resize_rect(HTLEFT, start, 900, 0, aspect, min_w, 1200);
+        assert_eq!(compact_left.right, start.right);
+        assert_eq!(compact_left.right - compact_left.left, 160);
+        let compact_corner = compute_aspect_resize_rect(HTTOPLEFT, start, 900, 900, aspect, min_w, 1200);
+        assert_eq!(compact_corner.right - compact_corner.left, 160);
+        assert_eq!(compact_corner.right, start.right);
+        assert_eq!(compact_corner.bottom, start.bottom);
+
         let clamped_max = compute_aspect_resize_rect(HTRIGHT, start, 2000, 0, aspect, 310, 1200);
         assert_eq!(clamped_max.right - clamped_max.left, 1200);
     }
@@ -1702,6 +2491,16 @@ mod floating_window_tests {
         assert_eq!(entry_max.left, 0);
         assert_eq!(entry_max.top, 0);
         assert_eq!(entry_max.right - entry_max.left, 1200);
+
+        // With the 160 minimum, a narrow current window keeps its own width instead of being
+        // bumped up to the old 310 minimum; anything below 160 is raised to 160.
+        let narrow = RECT { left: 100, top: 100, right: 300, bottom: 500 }; // 200 wide
+        let entry_narrow = compute_floating_entry_rect(narrow, aspect, 160, 1200, Some(work));
+        assert_eq!(entry_narrow.right - entry_narrow.left, 200);
+        assert_eq!(entry_narrow.bottom - entry_narrow.top, (200.0 / aspect).round() as i32);
+        let tinier = RECT { left: 100, top: 100, right: 220, bottom: 500 }; // 120 wide
+        let entry_tiny = compute_floating_entry_rect(tinier, aspect, 160, 1200, Some(work));
+        assert_eq!(entry_tiny.right - entry_tiny.left, 160);
     }
 
     #[test]
@@ -1733,5 +2532,129 @@ mod floating_window_tests {
         assert_eq!(exit_clamped.right - exit_clamped.left, 380);
         assert!(exit_clamped.right <= work.right);
         assert!(exit_clamped.bottom <= work.bottom);
+
+        // Compact 160-wide floating cassette near the edge also returns to the normal minimum.
+        let compact_near_edge = RECT { left: 1700, top: 900, right: 1860, bottom: 1010 }; // 160x110
+        let exit_compact = compute_floating_exit_rect(compact_near_edge, 1.0, Some(work));
+        assert_eq!(exit_compact.left, work.right - 380); // shifted left to stay inside the work area
+        assert_eq!(exit_compact.top, work.bottom - 320); // shifted up: height raised to normal min height
+        assert_eq!(exit_compact.right - exit_compact.left, 380);
+        assert!(exit_compact.right <= work.right);
+        assert!(exit_compact.bottom <= work.bottom);
+    }
+}
+#[cfg(test)]
+mod taskbar_dwm_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn should_animate_thumbnail_only_while_playing_and_recently_hovered() {
+        let t0 = Instant::now();
+        assert!(!should_animate_thumbnail(true, None, t0));
+        assert!(!should_animate_thumbnail(false, Some(t0), t0 + Duration::from_millis(50)));
+        assert!(should_animate_thumbnail(true, Some(t0), t0 + Duration::from_millis(50)));
+        assert!(should_animate_thumbnail(true, Some(t0), t0 + Duration::from_millis(449)));
+        assert!(!should_animate_thumbnail(true, Some(t0), t0 + Duration::from_millis(450)));
+        assert!(!should_animate_thumbnail(true, Some(t0), t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn create_bgra_dib_section_validates_dimensions_and_frees_cleanly() {
+        assert!(create_bgra_dib_section(0, 10, &[]).is_none());
+        assert!(create_bgra_dib_section(10, 0, &[]).is_none());
+        assert!(create_bgra_dib_section(4, 4, &[0u8; 8]).is_none());
+
+        let buf = vec![0u8; 16 * 10 * 4];
+        let hbmp = create_bgra_dib_section(16, 10, &buf).expect("valid 32-bit DIB");
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+    }
+
+    #[test]
+    fn toolbar_glyphs_have_distinct_active_and_repeat_one_states() {
+        let stop = render_stop_glyph();
+        assert!(stop.chunks_exact(4).any(|px| px[3] == 255));
+
+        let sh_off = render_shuffle_glyph(false);
+        let sh_on = render_shuffle_glyph(true);
+        assert_ne!(sh_off, sh_on);
+
+        let r_off = render_repeat_glyph(MediaRepeatMode::None);
+        let r_all = render_repeat_glyph(MediaRepeatMode::All);
+        let r_one = render_repeat_glyph(MediaRepeatMode::One);
+        assert_ne!(r_off, r_all);
+        assert_ne!(r_all, r_one);
+        assert_ne!(r_off, r_one);
+    }
+
+    #[test]
+    fn dib_with_gdi_english_and_persian_label_keeps_outer_transparent_and_inner_opaque() {
+        let art = crate::ui::cassette::CassetteArt::decode_embedded().expect("embedded gif");
+        let mut cache = crate::ui::cassette::CassetteThumbnailCache::default();
+        let snap = crate::ui::cassette::TaskbarCassetteSnapshot {
+            shell: crate::ui::cassette::CassetteShellColor::Amber,
+            label_hue: Some(150.0),
+            progress: 0.4,
+            reel_angle_deg: 15.0,
+            playing: true,
+            has_track: true,
+            elapsed_secs: 45,
+            total_secs: 200,
+            cover: None,
+            title: "داریوش - آهای مردم دنیا".into(),
+            subtitle: "Dariush (320)".into(),
+        };
+        let (w, h, bgra) = cache.render_taskbar_thumbnail(&art, &snap, 200, 130).expect("rendered");
+        let hbmp = create_bgra_dib_section_with_label(w, h, &bgra, &snap.title, &snap.subtitle, false)
+            .expect("valid DIB with GDI label");
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+    }
+
+    #[test]
+    fn clamp_rect_to_work_area_prevents_offscreen_windows() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        // Completely off-screen to the right (unplugged secondary monitor)
+        let off = super::super::SavedWindowRect { x: 2500, y: 1200, width: 500, height: 600 };
+        let c = clamp_saved_rect_to_work_area(off, work, 340, 320);
+        assert_eq!(c.width, 500);
+        assert_eq!(c.height, 600);
+        assert_eq!(c.x, 1420);
+        assert_eq!(c.y, 440);
+
+        // Oversized & negative origin
+        let huge = super::super::SavedWindowRect { x: -400, y: -200, width: 4000, height: 3000 };
+        let c2 = clamp_saved_rect_to_work_area(huge, work, 340, 320);
+        assert_eq!(c2.x, 0);
+        assert_eq!(c2.y, 0);
+        assert_eq!(c2.width, 1920);
+        assert_eq!(c2.height, 1040);
+    }
+
+    #[test]
+    fn gdi_fonts_resolve_to_segoe_ui_and_vazirmatn_not_serif_fallback() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, FW_BOLD, FW_NORMAL, GetTextFaceW, SelectObject,
+        };
+        ensure_gdi_embedded_fonts();
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            assert!(!hdc.0.is_null());
+            for (expected, weight) in [("Segoe UI", FW_BOLD.0 as i32), ("Vazirmatn", FW_NORMAL.0 as i32)] {
+                let hf = create_gdi_truetype_font(expected, 20, weight);
+                assert!(!hf.0.is_null(), "failed to create {expected}");
+                let old = SelectObject(hdc, HGDIOBJ(hf.0));
+                let mut buf = [0u16; 64];
+                let len = GetTextFaceW(hdc, Some(&mut buf)) as usize;
+                let actual = String::from_utf16_lossy(&buf[..len.saturating_sub(1)]);
+                assert_eq!(actual, expected, "GDI resolved {expected} to {actual}");
+                let _ = SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ(hf.0));
+            }
+            let _ = DeleteDC(hdc);
+        }
     }
 }

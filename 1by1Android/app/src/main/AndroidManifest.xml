@@ -15,6 +15,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:name=".OneByOneApplication"
@@ -233,6 +234,16 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".LockscreenCassetteActivity"
+            android:exported="false"
+            android:showOnLockScreen="true"
+            android:turnScreenOn="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|layoutDirection"
+            android:theme="@style/Theme.OneByOnePlayer" />
+
         <service
             android:name=".audio.PlaybackService"
             android:exported="true"
@@ -255,3 +266,4 @@
         </provider>
     </application>
 </manifest>
+

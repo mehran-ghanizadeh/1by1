@@ -6,6 +6,7 @@ import com.onebyone.player.ui.cassette.CassetteShellColor
 import com.onebyone.player.ui.cassette.CassetteShellRecolor
 import com.onebyone.player.ui.cassette.CassetteShellTracker
 import com.onebyone.player.ui.cassette.CRect
+import com.onebyone.player.ui.cassette.TrackColorHash
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -91,7 +92,8 @@ class CassetteTest {
         assertFalse(t.syncTrack(null))
         assertEquals(h1, t.hue)
         assertTrue(t.syncTrack("a.mp3", Random(3)))
-        assertTrue(CassetteModel.hueDistance(h1!!, t.hue!!) >= 40f - 1e-3f)
+        // Deterministic: the same file gets the same hue again.
+        assertEquals(h1, t.hue)
     }
 
     @Test
@@ -114,7 +116,7 @@ class CassetteTest {
             assertEquals(165f, a.x, 1e-3f)
             assertEquals(813f, a.right, 1e-3f)
         }
-        assertEquals(114f, CassetteModel.labelLineRect(fitted, 0).bottom, 1e-3f)
+        assertEquals(120f, CassetteModel.labelLineRect(fitted, 0).bottom, 1e-3f)
         assertEquals(161f, CassetteModel.labelLineRect(fitted, 1).bottom, 1e-3f)
     }
 
@@ -231,5 +233,86 @@ class CassetteTest {
         // Purple body is shell plastic; transparent pixel is not.
         assertTrue(CassetteShellRecolor.isShellPlasticPixel(255, 76, 68, 100))
         assertFalse(CassetteShellRecolor.isShellPlasticPixel(0, 76, 68, 100))
+    }
+
+    // ---------------- deterministic track colours (content fingerprint) ----------------
+
+    private fun pattern(n: Int): ByteArray = ByteArray(n) { ((it * 31 + 7) and 0xFF).toByte() }
+
+    @Test
+    fun fileNameHashMatchesSharedFnv1aSplitMix64Values() {
+        assertEquals(0xf52a15e9a9b5e89bUL, TrackColorHash.trackColorHash(""))
+        assertEquals(0x43f73561741536a7UL, TrackColorHash.trackColorHash("a.mp3"))
+        assertEquals(0x591970815cddd013UL, TrackColorHash.trackColorHash("track.mp3"))
+        assertEquals(0x99d2ed60401edf81UL, TrackColorHash.trackColorHash("Song.MP3"))
+        // Case-insensitive and trimmed.
+        assertEquals(TrackColorHash.trackColorHash("song.mp3"), TrackColorHash.trackColorHash("  SONG.Mp3 "))
+        assertEquals(0xb8c0ad8e515bf61cUL, TrackColorHash.trackColorHash("آهنگ فارسی.mp3"))
+        assertEquals(223f, TrackColorHash.labelHue(TrackColorHash.trackColorHash("a.mp3")), 0f)
+        assertEquals(CassetteShellColor.Charcoal, TrackColorHash.randomShell(TrackColorHash.trackColorHash("a.mp3")))
+    }
+
+    @Test
+    fun contentHashMatchesExpectedValuesForSmallAndLargeFiles() {
+        fun h(n: Int) = TrackColorHash.contentHashOfFile(writeTemp("c$n.bin", pattern(n)))!!
+        assertEquals(0x813f0174a2367c13UL, h(0))
+        assertEquals(0x7dbb8ffffa40aff9UL, h(1))
+        assertEquals(0x1d03c6768aadfd98UL, h(100))
+        assertEquals(0xfe1cd4687fc7e1abUL, h(65536))
+        assertEquals(0x749dd5e135ca7ac4UL, h(65537))
+        assertEquals(0x5249fc4a077a1bcdUL, h(70000))
+        assertEquals(0xbc4f9e182883eb1cUL, h(200000))
+    }
+
+    private val tempDir: java.io.File by lazy {
+        java.nio.file.Files.createTempDirectory("cassette-hash").toFile().also { it.deleteOnExit() }
+    }
+
+    private fun writeTemp(name: String, data: ByteArray): java.io.File =
+        java.io.File(tempDir, name).also { it.writeBytes(data); it.deleteOnExit() }
+
+    @Test
+    fun identicalContentWithDifferentFileNamesGivesSameColours() {
+        val data = pattern(150000)
+        val a = writeTemp("first name.mp3", data)
+        val b = writeTemp("completely-different.flac", data)
+        val ha = TrackColorHash.contentHashOfFile(a)!!
+        val hb = TrackColorHash.contentHashOfFile(b)!!
+        assertEquals(ha, hb)
+        assertEquals(TrackColorHash.labelHue(ha), TrackColorHash.labelHue(hb), 0f)
+        assertEquals(TrackColorHash.randomShell(ha), TrackColorHash.randomShell(hb))
+        // Repeated reads are stable.
+        assertEquals(ha, TrackColorHash.contentHashOfFile(a))
+        // Different content (one byte changed in the tail) changes the hash.
+        val changed = data.copyOf().also { it[it.size - 10] = (it[it.size - 10] + 1).toByte() }
+        val c = writeTemp("changed.mp3", changed)
+        assertTrue(TrackColorHash.contentHashOfFile(c) != ha)
+        // Same size but different head also changes it.
+        val changedHead = data.copyOf().also { it[5] = (it[5] + 1).toByte() }
+        assertTrue(TrackColorHash.contentHashOfFile(writeTemp("changedHead.mp3", changedHead)) != ha)
+        // Missing file -> null (caller falls back to the file-name hash).
+        assertNull(TrackColorHash.contentHashOfFile(java.io.File(tempDir, "does-not-exist.mp3")))
+    }
+
+    @Test
+    fun derivedColoursAreSpreadAcrossTracks() {
+        val hues = HashSet<Float>()
+        val shells = HashSet<CassetteShellColor>()
+        for (i in 0 until 400) {
+            val h = TrackColorHash.trackColorHash("song_$i.mp3")
+            val hue = TrackColorHash.labelHue(h)
+            assertTrue(hue >= 0f && hue < 360f)
+            hues.add(hue)
+            val s = TrackColorHash.randomShell(h)
+            assertTrue(CassetteShellColor.FIXED.contains(s))
+            shells.add(s)
+        }
+        assertTrue("hues should spread: " + hues.size, hues.size > 200)
+        assertEquals(8, shells.size)
+        assertEquals(
+            listOf(CassetteShellColor.Slate, CassetteShellColor.Charcoal, CassetteShellColor.Ivory, CassetteShellColor.Cobalt,
+                CassetteShellColor.Burgundy, CassetteShellColor.Forest, CassetteShellColor.Amber, CassetteShellColor.Smoke),
+            CassetteShellColor.FIXED,
+        )
     }
 }

@@ -20,7 +20,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "l
 libloading = "0.9"
 symphonia-core = "0.5.5"
 lofty = "0.26"
-image = { version = "0.25.10", default-features = false, features = ["gif"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "png", "jpeg"] }
 smallvec = "1"
 
 [target.'cfg(windows)'.dependencies]

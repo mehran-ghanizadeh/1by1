@@ -39,3 +39,22 @@ pub fn exit_floating_cassette() {}
 
 pub fn has_floating_exit_request() -> bool { false }
 pub fn take_floating_exit_request() -> bool { false }
+
+pub fn set_taskbar_cassette_art(_art: std::sync::Arc<crate::ui::cassette::CassetteArt>) {}
+
+pub fn update_taskbar_cassette(_snap: crate::ui::cassette::TaskbarCassetteSnapshot) {}
+
+pub fn is_taskbar_thumbnail_active() -> bool { false }
+
+pub fn current_window_rect() -> Option<super::SavedWindowRect> { None }
+
+pub fn restore_normal_window_rect(_rect: super::SavedWindowRect) {}
+
+pub fn restore_floating_cassette(
+    _aspect_ratio: f64,
+    _default_logical_w: i32,
+    _min_logical_w: i32,
+    _max_logical_w: i32,
+    _saved_floating: Option<super::SavedWindowRect>,
+    _saved_normal: Option<super::SavedWindowRect>,
+) {}

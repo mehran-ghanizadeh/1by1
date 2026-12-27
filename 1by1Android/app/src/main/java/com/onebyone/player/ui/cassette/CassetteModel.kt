@@ -82,9 +82,11 @@ object CassetteModel {
         val yLine = RULED_LINES[line.coerceIn(0, 1)][2]
         val (x0, x1) = LABEL_TEXT_X
         val top = if (line == 0) 72f else 121f
+        // Title sits slightly lower now that the ruled lines are gone (bottom edge 114 -> 120).
+        val bottomEdge = if (line == 0) 120f else yLine
         val sx = cassette.w / SRC_W
         val sy = cassette.h / SRC_H
-        return CRect(cassette.x + x0 * sx, cassette.y + top * sy, (x1 - x0) * sx, (yLine - top) * sy)
+        return CRect(cassette.x + x0 * sx, cassette.y + top * sy, (x1 - x0) * sx, (bottomEdge - top) * sy)
     }
 
     fun labelCoverRect(cassette: CRect): CRect {
@@ -192,7 +194,7 @@ class CassetteHueTracker {
     fun syncTrack(path: String?, random: Random = Random.Default): Boolean {
         return when {
             path != null && path != track -> {
-                hue = CassetteModel.randomHueForTrack(hue, random)
+                hue = TrackColorHash.labelHue(TrackColorHash.trackColorHash(TrackColorHash.fileNameOf(path) ?: path))
                 track = path
                 true
             }

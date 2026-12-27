@@ -4,7 +4,9 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
@@ -28,19 +30,93 @@ data class FolderScanResult(
 
 class FolderRepository(private val context: Context) {
 
-    fun defaultStartDirectory(): String {
-        val ext = Environment.getExternalStorageDirectory()
-        val music = File(ext, "Music")
-        return if (music.exists() && music.isDirectory) {
-            music.absolutePath
-        } else {
-            ext.absolutePath
+    fun defaultStartDirectory(): String = StorageRootHelper.ROOT_ID
+
+    fun enumerateStorageVolumes(): List<StorageVolumeEntry> {
+        val candidates = mutableListOf<StorageVolumeEntry>()
+
+        // 1. Primary API on Android 11+ (API 30+): StorageManager.storageVolumes with real directory paths
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+                sm?.storageVolumes?.forEach { vol ->
+                    val state = vol.state
+                    if (state == Environment.MEDIA_MOUNTED || state == Environment.MEDIA_MOUNTED_READ_ONLY) {
+                        val dir = vol.directory
+                        if (dir != null && dir.exists() && dir.isDirectory) {
+                            val label = if (vol.isPrimary) {
+                                "Internal Storage"
+                            } else {
+                                vol.getDescription(context)?.takeIf { it.isNotBlank() } ?: dir.name
+                            }
+                            val canonical = try { dir.canonicalPath } catch (_: Throwable) { dir.absolutePath }
+                            candidates.add(StorageVolumeEntry(name = label, path = canonical, isPrimary = vol.isPrimary))
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
+
+        // 2. Always include Environment.getExternalStorageDirectory() as Internal Storage
+        try {
+            val ext = Environment.getExternalStorageDirectory()
+            if (ext != null && ext.exists() && ext.isDirectory) {
+                val canonical = try { ext.canonicalPath } catch (_: Throwable) { ext.absolutePath }
+                candidates.add(StorageVolumeEntry(name = "Internal Storage", path = canonical, isPrimary = true))
+            }
+        } catch (_: Throwable) {
+        }
+
+        // 3. Fallback scan of /storage/* for removable SD cards & USB OTG drives (especially API 26-29)
+        try {
+            val storageDir = File("/storage")
+            val ignored = setOf("self", "emulated", "enc_emulated", "knox-emulated")
+            storageDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name !in ignored && child.canRead()) {
+                    val canonical = try { child.canonicalPath } catch (_: Throwable) { child.absolutePath }
+                    candidates.add(StorageVolumeEntry(name = child.name, path = canonical, isPrimary = false))
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        return StorageRootHelper.deduplicateAndSortVolumes(candidates)
+    }
+
+    suspend fun scanStorageRoot(): FolderScanResult = withContext(Dispatchers.IO) {
+        val volumes = enumerateStorageVolumes()
+        val folders = volumes.map { vol ->
+            FolderItem(
+                id = vol.path,
+                name = vol.name,
+                pathOrUri = vol.path,
+                isSaf = false,
+                isStorageVolume = true,
+            )
+        }
+        FolderScanResult(
+            currentPathOrUri = StorageRootHelper.ROOT_ID,
+            isSaf = false,
+            breadcrumbs = StorageRootHelper.buildBreadcrumbsForPath(StorageRootHelper.ROOT_ID, volumes),
+            parentPathOrUri = null,
+            folders = folders,
+            tracks = emptyList(),
+        )
     }
 
     suspend fun scanFileSystemFolder(path: String): FolderScanResult = withContext(Dispatchers.IO) {
+        if (StorageRootHelper.isRootPath(path)) {
+            return@withContext scanStorageRoot()
+        }
+
         val dir = File(path)
-        val effectiveDir = if (dir.exists() && dir.isDirectory) dir else File(defaultStartDirectory())
+        if (!dir.exists() || !dir.isDirectory) {
+            return@withContext scanStorageRoot()
+        }
+
+        val effectiveDir = try { dir.canonicalFile } catch (_: Throwable) { dir }
+        val volumes = enumerateStorageVolumes()
         val children = effectiveDir.listFiles().orEmpty()
 
         val folders = children
@@ -52,6 +128,7 @@ class FolderRepository(private val context: Context) {
                     name = sub.name,
                     pathOrUri = sub.absolutePath,
                     isSaf = false,
+                    isStorageVolume = false,
                 )
             }
 
@@ -76,16 +153,11 @@ class FolderRepository(private val context: Context) {
                 )
             }
 
-        val rootPath = Environment.getExternalStorageDirectory().absolutePath
-        val parent = effectiveDir.parentFile?.absolutePath?.takeIf {
-            effectiveDir.absolutePath != rootPath && effectiveDir.absolutePath != "/"
-        }
-
         FolderScanResult(
             currentPathOrUri = effectiveDir.absolutePath,
             isSaf = false,
-            breadcrumbs = Formatters.buildFileSystemBreadcrumbs(effectiveDir.absolutePath),
-            parentPathOrUri = parent,
+            breadcrumbs = StorageRootHelper.buildBreadcrumbsForPath(effectiveDir.absolutePath, volumes),
+            parentPathOrUri = StorageRootHelper.parentPathFor(effectiveDir.absolutePath, volumes),
             folders = folders,
             tracks = tracks,
         )
@@ -370,3 +442,4 @@ class FolderRepository(private val context: Context) {
         return if (t.equals("<unknown>", ignoreCase = true)) "" else t
     }
 }
+

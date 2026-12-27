@@ -1,9 +1,15 @@
 package com.onebyone.player.audio
 
+import android.app.KeyguardManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
 import android.net.Uri
+import androidx.core.content.ContextCompat
+import androidx.media3.common.Player
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -23,8 +29,12 @@ import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
+import com.onebyone.player.LockscreenCassetteActivity
 import com.onebyone.player.MainActivity
 import com.onebyone.player.OneByOneApplication
+import com.onebyone.player.ui.cassette.CassetteNotificationArt
+import com.onebyone.player.ui.cassette.NotificationArtworkSelector
+import com.onebyone.player.ui.theme.OneByOneThemes
 import com.onebyone.player.audio.midi.MidiAwareDataSourceFactory
 import com.onebyone.player.data.AudioTagReader
 import com.onebyone.player.data.FolderRepository
@@ -38,8 +48,31 @@ import java.io.File
 
 class PlaybackService : MediaLibraryService() {
     private var mediaLibrarySession: MediaLibrarySession? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var audioRouteMonitor: AudioRouteMonitor? = null
+    private var screenReceiverRegistered = false
     private lateinit var folderRepository: FolderRepository
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action != Intent.ACTION_SCREEN_OFF && action != Intent.ACTION_SCREEN_ON) return
+            val app = application as? OneByOneApplication ?: return
+            val player = exoPlayer ?: return
+            if (!app.settingsFlow.value.lockscreenCassette || !player.isPlaying) return
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (action == Intent.ACTION_SCREEN_ON && km?.isKeyguardLocked != true) return
+            runCatching {
+                startActivity(
+                    Intent(this@PlaybackService, LockscreenCassetteActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                )
+            }
+        }
+    }
 
     // In-memory cache of last browsed folder tracks so Android Auto track selection plays with full queue
     @Volatile
@@ -81,15 +114,53 @@ class PlaybackService : MediaLibraryService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
+        val saved = app.settingsFlow.value
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, true)
-            .setHandleAudioBecomingNoisy(true)
+            .setHandleAudioBecomingNoisy(saved.headsetAutoPlay)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
+        exoPlayer = player
 
-        val saved = app.settingsRepository.load()
         player.volume = saved.volume.coerceIn(0f, 1f)
         player.setPlaybackParameters(PlaybackParameters(saved.speed, saved.pitch))
+
+        val monitor = AudioRouteMonitor(
+            context = this,
+            initialEnabled = saved.headsetAutoPlay,
+            onPlayRequested = {
+                val p = exoPlayer ?: return@AudioRouteMonitor
+                if (p.mediaItemCount > 0 && !p.isPlaying) {
+                    if (p.playbackState == Player.STATE_IDLE) p.prepare()
+                    p.play()
+                }
+            },
+            onPauseRequested = {
+                val p = exoPlayer ?: return@AudioRouteMonitor
+                if (p.isPlaying) p.pause()
+            },
+        )
+        monitor.register()
+        audioRouteMonitor = monitor
+
+        ContextCompat.registerReceiver(
+            this,
+            screenReceiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            },
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        screenReceiverRegistered = true
+
+        mainScope.launch {
+            app.settingsFlow.collect { latest ->
+                audioRouteMonitor?.setEnabled(latest.headsetAutoPlay)
+                exoPlayer?.setHandleAudioBecomingNoisy(latest.headsetAutoPlay)
+            }
+        }
 
         val sessionActivityIntent = PendingIntent.getActivity(
             this,
@@ -103,6 +174,107 @@ class PlaybackService : MediaLibraryService() {
         mediaLibrarySession = MediaLibrarySession.Builder(this, player, libraryCallback)
             .setSessionActivity(sessionActivityIntent)
             .build()
+
+        // Keep the saved "last track / position" current even while no activity is bound
+        // (screen off, app in background), so the next cold launch resumes where the user left off.
+        player.addListener(sessionPersistenceListener)
+        mainScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(SESSION_POSITION_SAVE_INTERVAL_MS)
+                if (player.isPlaying) persistSessionPosition()
+            }
+        }
+    }
+
+    private var sessionHadItems = false
+
+    private val sessionPersistenceListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (!isPlaying) persistSession()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) persistSession()
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            persistSession()
+        }
+
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            persistSession()
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) persistSession()
+        }
+    }
+
+    private fun sessionQueue(player: Player): List<TrackItem>? {
+        val count = player.mediaItemCount
+        if (count == 0) return null
+        val saved = (application as OneByOneApplication).settingsRepository.loadPlaybackSession()
+        val list = ArrayList<TrackItem>(count)
+        for (i in 0 until count) {
+            val item = player.getMediaItemAt(i)
+            val uriStr = item.localConfiguration?.uri?.toString()
+            val known = saved?.queue?.firstOrNull { it.id == item.mediaId && (uriStr == null || it.uri == uriStr) }
+            if (known != null) {
+                list.add(known)
+                continue
+            }
+            if (uriStr == null) return null
+            val meta = item.mediaMetadata
+            val title = meta.title?.toString()?.takeIf { it.isNotBlank() }
+                ?: Uri.parse(uriStr).lastPathSegment
+                ?: "Track"
+            list.add(
+                TrackItem(
+                    id = item.mediaId.ifBlank { uriStr },
+                    uri = uriStr,
+                    displayName = title,
+                    extension = com.onebyone.player.model.Formatters.fileExtension(title),
+                    durationMs = 0L,
+                    filePath = if (uriStr.startsWith("file://")) Uri.parse(uriStr).path else null,
+                    artist = meta.artist?.toString().orEmpty(),
+                    album = meta.albumTitle?.toString().orEmpty(),
+                )
+            )
+        }
+        return list
+    }
+
+    private fun persistSession() {
+        val player = exoPlayer ?: return
+        val app = application as? OneByOneApplication ?: return
+        if (player.mediaItemCount == 0) {
+            if (sessionHadItems) {
+                sessionHadItems = false
+                app.settingsRepository.savePlaybackSession(null)
+            }
+            return
+        }
+        val tracks = sessionQueue(player) ?: return
+        sessionHadItems = true
+        val index = player.currentMediaItemIndex.coerceIn(0, tracks.lastIndex)
+        app.settingsRepository.savePlaybackSession(
+            com.onebyone.player.data.SavedPlaybackSession(tracks, index, player.currentPosition.coerceAtLeast(0L))
+        )
+    }
+
+    private fun persistSessionPosition() {
+        val player = exoPlayer ?: return
+        val app = application as? OneByOneApplication ?: return
+        if (player.mediaItemCount == 0) return
+        if (!sessionHadItems) {
+            persistSession()
+            return
+        }
+        app.settingsRepository.savePlaybackPosition(player.currentPosition.coerceAtLeast(0L))
     }
 
     private val libraryCallback = object : MediaLibrarySession.Callback {
@@ -191,7 +363,10 @@ class PlaybackService : MediaLibraryService() {
                         val idx = cached.indexOfFirst { it.uri == requestedUri }
                         if (idx >= 0) {
                             val queueItems = cached.mapIndexed { i, t ->
-                                val art = if (i == idx) AudioTagReader.readArtworkBytes(this@PlaybackService, t) else null
+                                val art = if (i == idx) {
+                                    val embedded = AudioTagReader.readArtworkBytes(this@PlaybackService, t)
+                                    buildServiceNotificationArtwork(t, embedded)
+                                } else null
                                 MediaLibraryTree.buildPlayableTrackItem(t, art)
                             }
                             future.set(MediaSession.MediaItemsWithStartPosition(queueItems, idx, startPositionMs))
@@ -278,7 +453,8 @@ class PlaybackService : MediaLibraryService() {
             ?: return item
         val cached = lastBrowsedTracks.firstOrNull { it.uri == trackUri }
         val track = cached ?: folderRepository.trackFromExternalUri(Uri.parse(trackUri))
-        val art = AudioTagReader.readArtworkBytes(this, track)
+        val embedded = AudioTagReader.readArtworkBytes(this, track)
+        val art = buildServiceNotificationArtwork(track, embedded)
         return MediaLibraryTree.buildPlayableTrackItem(track, art)
     }
 
@@ -295,25 +471,63 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        persistSession()
         val player = mediaLibrarySession?.player
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
             stopSelf()
         }
     }
 
+    private fun buildServiceNotificationArtwork(track: TrackItem, embeddedCover: ByteArray?): ByteArray? {
+        val app = application as OneByOneApplication
+        val settings = app.settingsFlow.value
+        val (hue, shellColor) = app.resolveCassetteStyle(track, settings.cassetteShell)
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val palette = OneByOneThemes.resolve(settings.themeName, systemDark)
+        val bgArgb = 0xFF000000.toInt() or palette.bgHex
+        return NotificationArtworkSelector.selectArtworkBytes(
+            mode = settings.notificationArtwork,
+            embeddedCover = embeddedCover,
+        ) {
+            val details = runCatching { AudioTagReader.readFullDetails(this, track) }.getOrNull()
+            CassetteNotificationArt.renderCassetteArtworkBytes(
+                context = this,
+                track = track,
+                embeddedCover = embeddedCover,
+                hue = hue,
+                shellColor = shellColor,
+                progress = 0f,
+                bgColorArgb = bgArgb,
+                titleOverride = details?.title,
+                artistOverride = details?.artist,
+            )
+        }
+    }
+
     override fun onDestroy() {
+        persistSession()
+        audioRouteMonitor?.unregister()
+        audioRouteMonitor = null
+        if (screenReceiverRegistered) {
+            screenReceiverRegistered = false
+            runCatching { unregisterReceiver(screenReceiver) }
+        }
+        mainScope.cancel()
         serviceScope.cancel()
         mediaLibrarySession?.run {
             player.release()
             release()
         }
         mediaLibrarySession = null
+        exoPlayer = null
         super.onDestroy()
     }
 
     companion object {
+        private const val SESSION_POSITION_SAVE_INTERVAL_MS = 5_000L
         private const val LOW_LATENCY_MIN_PCM_BUFFER_US = 80_000
         private const val LOW_LATENCY_MAX_PCM_BUFFER_US = 150_000
         private const val LOW_LATENCY_PCM_BUFFER_FACTOR = 2
     }
 }
+

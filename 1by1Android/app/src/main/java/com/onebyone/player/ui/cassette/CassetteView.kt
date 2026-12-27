@@ -1,6 +1,6 @@
 package com.onebyone.player.ui.cassette
 
-import android.graphics.Bitmap
+import com.onebyone.player.OneByOneApplication
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -68,26 +68,29 @@ class CassetteResources(val art: CassetteArt, val shell: ImageBitmap, val hue: F
  * the main thread; the previous colour stays visible until the new one is ready.
  */
 @Composable
-fun rememberCassetteResources(trackKey: String?, shellPreference: String = "Random"): CassetteResources? {
+fun rememberCassetteResources(track: com.onebyone.player.model.TrackItem?, shellPreference: String = "Random"): CassetteResources? {
     val context = LocalContext.current.applicationContext
     var art by remember { mutableStateOf<CassetteArt?>(null) }
     var res by remember { mutableStateOf<CassetteResources?>(null) }
+    val app = context as? OneByOneApplication
     val tracker = remember { CassetteHueTracker() }
     val shellTracker = remember { CassetteShellTracker() }
     LaunchedEffect(Unit) {
         art = withContext(Dispatchers.Default) {
-            CassetteArt.load(context)?.also { it.shadowBitmap() }
+            CassetteArt.getOrLoad(context)?.also { it.shadowBitmap() }
         }
     }
     val loadedArt = art
-    LaunchedEffect(loadedArt, trackKey, shellPreference) {
-        // Trackers are updated even before the art is loaded, so no track / setting change is lost.
-        shellTracker.setPreference(shellPreference)
-        tracker.syncTrack(trackKey)
-        shellTracker.syncTrack(trackKey)
+    LaunchedEffect(loadedArt, track?.id, track?.uri, shellPreference) {
+        val (hue, color) = if (app != null) {
+            withContext(Dispatchers.IO) { app.resolveCassetteStyle(track, shellPreference) }
+        } else {
+            shellTracker.setPreference(shellPreference)
+            tracker.syncTrack(track?.id)
+            shellTracker.syncTrack(track?.id)
+            tracker.hue to shellTracker.shell
+        }
         val a = loadedArt ?: return@LaunchedEffect
-        val hue = tracker.hue
-        val color = shellTracker.shell
         val cur = res
         if (cur == null || cur.hue != hue || cur.shellColor != color) {
             val bmp = withContext(Dispatchers.Default) { a.tintedShell(hue, color).asImageBitmap() }
@@ -191,7 +194,7 @@ fun DrawScope.drawCassette(
  * downwards, exactly like 1by1Rust render_expanded_cassette().
  */
 private fun DrawScope.drawCassetteShadow(res: CassetteResources, fitted: CRect) {
-    val shadow = res.art.shadowBitmap().asImageBitmap()
+    val shadow = res.art.shadowImage()
     val padX = fitted.w * CassetteArt.SHADOW_PAD / CassetteModel.SRC_W
     val padY = fitted.h * CassetteArt.SHADOW_PAD / CassetteModel.SRC_H
     drawImage(
@@ -232,12 +235,11 @@ private fun DrawScope.drawOverlay(res: CassetteResources, progress: Float, angle
         )
     }
     // Rotating reels (sprites already masked to the reel disk).
-    drawReel(res.art.reelLeft, CassetteArt.REEL_LEFT_ORIGIN, CassetteModel.REEL_LEFT, angleDeg)
-    drawReel(res.art.reelRight, CassetteArt.REEL_RIGHT_ORIGIN, CassetteModel.REEL_RIGHT, angleDeg)
+    drawReel(res.art.reelLeftImage, CassetteArt.REEL_LEFT_ORIGIN, CassetteModel.REEL_LEFT, angleDeg)
+    drawReel(res.art.reelRightImage, CassetteArt.REEL_RIGHT_ORIGIN, CassetteModel.REEL_RIGHT, angleDeg)
 }
 
-private fun DrawScope.drawReel(sprite: Bitmap, origin: Pair<Float, Float>, center: Pair<Float, Float>, angleDeg: Float) {
-    val img = sprite.asImageBitmap()
+private fun DrawScope.drawReel(img: ImageBitmap, origin: Pair<Float, Float>, center: Pair<Float, Float>, angleDeg: Float) {
     rotate(degrees = angleDeg, pivot = Offset(center.first, center.second)) {
         drawImage(
             image = img,
@@ -274,6 +276,7 @@ fun ExpandedCassette(
     angleDeg: Float,
     label: CassetteLabel?,
     modifier: Modifier = Modifier,
+    showShadow: Boolean = true,
 ) {
     BoxWithConstraints(modifier = modifier.clipToBounds()) {
         val density = LocalDensity.current
@@ -281,7 +284,7 @@ fun ExpandedCassette(
         val availH = with(density) { maxHeight.toPx() }
         val fitted = CassetteModel.fittedCassetteRect(availW, availH)
         Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCassette(res, progress, angleDeg, shadow = true)
+            drawCassette(res, progress, angleDeg, shadow = showShadow)
         }
         if (label != null && fitted.w > 0f) {
             val ink = Color(0xFF1E1B2E)
@@ -321,7 +324,7 @@ fun ExpandedCassette(
                         color = ink.copy(alpha = if (ix == 0) 0.90f else 0.78f),
                         fontSize = with(density) { fontPx.toSp() },
                         lineHeight = with(density) { (fontPx * 1.25f).toSp() },
-                        fontWeight = if (ix == 0) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (ix == 0) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         textAlign = if (hasCover) TextAlign.Start else TextAlign.Center,
@@ -331,3 +334,4 @@ fun ExpandedCassette(
         }
     }
 }
+

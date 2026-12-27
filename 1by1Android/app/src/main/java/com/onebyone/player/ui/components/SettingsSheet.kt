@@ -37,6 +37,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.onebyone.player.model.NotificationArtworkMode
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.ui.theme.LocalOneByOnePalette
 import com.onebyone.player.ui.theme.OneByOneFonts
@@ -58,12 +59,15 @@ fun SettingsSheet(
     onSelectEnglishFont: (String) -> Unit,
     onSelectPersianFont: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
-    onPickSafFolder: () -> Unit,
-    onResetToMusicFolder: () -> Unit,
+    onOpenStorageRoot: () -> Unit,
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
     onSelectCassetteShell: (String) -> Unit = {},
+    onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
+    onToggleLockscreenCassette: (Boolean) -> Unit = {},
+    onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
+    onToggleHeadsetAutoPlay: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOneByOnePalette.current
@@ -160,13 +164,22 @@ fun SettingsSheet(
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
                 when (selectedTab) {
-                    0 -> DisplaySection(settings, systemDark, onSelectTheme, onUiScaleChange, onSelectCassetteShell)
+                    0 -> DisplaySection(
+                        settings = settings,
+                        systemDark = systemDark,
+                        onSelectTheme = onSelectTheme,
+                        onUiScaleChange = onUiScaleChange,
+                        onSelectCassetteShell = onSelectCassetteShell,
+                        onSelectNotificationArtwork = onSelectNotificationArtwork,
+                        onToggleLockscreenCassette = onToggleLockscreenCassette,
+                        onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
+                    )
                     1 -> FontSection(settings, onSelectEnglishFont, onSelectPersianFont)
                     else -> FolderMidiSection(
                         settings = settings,
                         hasStoragePermission = hasStoragePermission,
-                        onPickSafFolder = { onDismiss(); onPickSafFolder() },
-                        onResetToMusicFolder = { onDismiss(); onResetToMusicFolder() },
+                        onToggleHeadsetAutoPlay = onToggleHeadsetAutoPlay,
+                        onOpenStorageRoot = { onDismiss(); onOpenStorageRoot() },
                         onRequestStoragePermission = { onDismiss(); onRequestStoragePermission() },
                         onPickSoundFont = { onDismiss(); onPickSoundFont() },
                         onResetSoundFont = onResetSoundFont,
@@ -190,6 +203,9 @@ private fun DisplaySection(
     onSelectTheme: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
     onSelectCassetteShell: (String) -> Unit = {},
+    onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
+    onToggleLockscreenCassette: (Boolean) -> Unit = {},
+    onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
 ) {
     val palette = LocalOneByOnePalette.current
     val current = OneByOneThemes.sanitizeName(settings.themeName)
@@ -278,6 +294,24 @@ private fun DisplaySection(
     Spacer(Modifier.height(8.dp))
     SectionLabel("Cassette shell")
     CassetteShellSelector(settings.cassetteShell, onSelectCassetteShell)
+
+    Spacer(Modifier.height(8.dp))
+    SectionLabel("Notification artwork")
+    NotificationArtworkSelectorRow(settings.notificationArtwork, onSelectNotificationArtwork)
+
+    Spacer(Modifier.height(8.dp))
+    SettingsToggleRow(
+        title = "Lockscreen cassette",
+        subtitle = "Show animated cassette over the lockscreen while playing",
+        checked = settings.lockscreenCassette,
+        onCheckedChange = onToggleLockscreenCassette,
+    )
+    SettingsToggleRow(
+        title = "AMOLED black background",
+        subtitle = "Pure black (#000000) background in fullscreen cassette view",
+        checked = settings.amoledCassetteBg,
+        onCheckedChange = onToggleAmoledCassetteBg,
+    )
 
     Spacer(Modifier.height(8.dp))
     SectionLabel("Display zoom")
@@ -409,23 +443,31 @@ private fun FontDropdownRow(
 private fun FolderMidiSection(
     settings: PlayerSettings,
     hasStoragePermission: Boolean,
-    onPickSafFolder: () -> Unit,
-    onResetToMusicFolder: () -> Unit,
+    onToggleHeadsetAutoPlay: (Boolean) -> Unit,
+    onOpenStorageRoot: () -> Unit,
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
 ) {
     val palette = LocalOneByOnePalette.current
-    SectionLabel("Audio folder & storage")
+    SectionLabel("Playback")
+    SettingsToggleRow(
+        title = "Headset & Bluetooth",
+        subtitle = "Play on connect, pause on disconnect",
+        checked = settings.headsetAutoPlay,
+        onCheckedChange = onToggleHeadsetAutoPlay,
+    )
+
+    Spacer(Modifier.height(8.dp))
+    SectionLabel("Storage")
     Text(
-        "Browse internal storage directly or pick any folder (including SD card or Downloads) via Android Storage Access Framework.",
+        "Browse all available storages (Internal Storage, SD Card, USB) directly from Storage root.",
         color = palette.fg.copy(alpha = 0.6f),
         fontSize = 12.sp,
     )
-    SettingsActionRow("Pick Folder (SAF)", "Choose any folder with system picker", onPickSafFolder)
-    SettingsActionRow("Open Internal Music Folder", "/storage/emulated/0/Music", onResetToMusicFolder)
+    SettingsActionRow("Open Storage Root", "Show all available storage volumes", onOpenStorageRoot)
     if (!hasStoragePermission) {
-        SettingsActionRow("Grant Audio Storage Permission", "Required for direct filesystem browsing", onRequestStoragePermission)
+        SettingsActionRow("Grant Storage Access", "Allow full filesystem browsing across all storages", onRequestStoragePermission)
     }
 
     Spacer(Modifier.height(8.dp))
@@ -458,6 +500,86 @@ private fun FolderMidiSection(
     SettingsActionRow("Pick SoundFont (.sf2)", "Load any SoundFont 2 file for real MIDI instrument synthesis", onPickSoundFont)
     if (settings.soundFontUri.isNotBlank()) {
         SettingsActionRow("Use Built-in GM Synth", "Clear custom SoundFont and use the lightweight built-in synth", onResetSoundFont)
+    }
+}
+
+@Composable
+private fun NotificationArtworkSelectorRow(
+    current: NotificationArtworkMode,
+    onSelect: (NotificationArtworkMode) -> Unit,
+) {
+    val palette = LocalOneByOnePalette.current
+    val options = listOf(
+        NotificationArtworkMode.CASSETTE to "Cassette",
+        NotificationArtworkMode.ALBUM_ART to "Album art",
+    )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        options.forEach { (mode, label) ->
+            val selected = mode == current
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(30.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .border(1.dp, if (selected) palette.accent else palette.subtle, RoundedCornerShape(4.dp))
+                    .then(if (selected) Modifier.background(palette.accent.copy(alpha = 0.18f)) else Modifier)
+                    .flatClickable { onSelect(mode) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    color = if (selected) palette.accent else palette.fg,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val palette = LocalOneByOnePalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(4.dp))
+            .border(1.dp, palette.subtle, RoundedCornerShape(4.dp))
+            .flatClickable { onCheckedChange(!checked) }
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = palette.fg, fontSize = 13.sp)
+            Text(subtitle, color = palette.fg.copy(alpha = 0.6f), fontSize = 11.sp)
+        }
+        // Pill switch matching EqualizerSheet (32 x 18 dp, 14 dp circular thumb)
+        Box(
+            modifier = Modifier
+                .size(width = 32.dp, height = 18.dp)
+                .clip(CircleShape)
+                .background(if (checked) palette.accent else palette.subtle)
+                .flatClickable { onCheckedChange(!checked) },
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
+                    .padding(horizontal = 2.dp)
+                    .size(14.dp)
+                    .clip(CircleShape)
+                    .background(if (checked) palette.bg else palette.fg),
+            )
+        }
     }
 }
 
@@ -549,3 +671,5 @@ private fun CassetteShellSelector(currentName: String, onSelect: (String) -> Uni
         }
     }
 }
+
+
