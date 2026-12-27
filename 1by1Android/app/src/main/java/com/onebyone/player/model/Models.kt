@@ -121,7 +121,11 @@ data class PlayerSettings(
     val lastSafTreeUri: String = "",
     val soundFontUri: String = "",
     val soundFontName: String = "",
-    /** Settings -> Display -> Cassette shell: "Random" (default) or a fixed shell colour name. */
+    /**
+     * Legacy Settings -> Display -> Cassette shell value ("Random" or a fixed shell colour name).
+     * No longer shown or used: the shell colour is always computed from the track's content hash.
+     * Still read/written so settings saved by older versions load without errors.
+     */
     val cassetteShell: String = "Random",
     /** Settings -> Display -> Notification artwork: CASSETTE (default) or ALBUM_ART. */
     val notificationArtwork: NotificationArtworkMode = NotificationArtworkMode.CASSETTE,
@@ -188,7 +192,9 @@ data class PlaybackUiState(
 object Formatters {
     val SUPPORTED_AUDIO_EXTENSIONS: Set<String> = setOf(
         "mp3", "flac", "ogg", "opus", "wav", "m4a", "aac",
-        "wma", "webm", "amr", "3gp", "mid", "midi", "rmi", "kar"
+        "wma", "webm", "weba", "amr", "3gp", "3gpp", "mid", "midi", "rmi", "kar",
+        "mp2", "mp1", "mpa", "m4b", "m4r", "mp4", "aiff", "aif", "aifc", "ape", "wv",
+        "mka", "oga", "spx", "ac3", "eac3", "ec3", "dts"
     )
 
     private val INVALID_FILENAME_CHARS = charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|', '\u0000')

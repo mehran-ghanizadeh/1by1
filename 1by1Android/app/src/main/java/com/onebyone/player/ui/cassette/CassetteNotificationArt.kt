@@ -8,8 +8,6 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
@@ -20,8 +18,6 @@ import android.text.TextUtils
 import com.onebyone.player.model.NotificationArtworkMode
 import com.onebyone.player.model.TrackItem
 import java.io.ByteArrayOutputStream
-import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -73,17 +69,12 @@ object CassetteNotificationArt {
         context: Context,
         track: TrackItem,
         embeddedCover: ByteArray?,
-        hue: Float?,
-        shellColor: CassetteShellColor,
+        cassetteStyle: CassetteStyle,
         progress: Float = 0f,
         bgColorArgb: Int = 0xFF1A1926.toInt(),
         titleOverride: String? = null,
         artistOverride: String? = null,
     ): ByteArray? {
-        val art = CassetteArt.getOrLoad(context) ?: return null
-        val tintedShell = art.tintedShell(hue, shellColor)
-        val shadowBmp = art.shadowBitmap()
-
         val out = Bitmap.createBitmap(OUT_SIZE, OUT_SIZE, Bitmap.Config.ARGB_8888)
         var coverBmp: Bitmap? = null
         try {
@@ -125,54 +116,12 @@ object CassetteNotificationArt {
             val sx = fitted.w / CassetteModel.SRC_W
             val sy = fitted.h / CassetteModel.SRC_H
 
-            // 1. Soft drop shadow
-            val padX = CassetteArt.SHADOW_PAD * sx
-            val padY = CassetteArt.SHADOW_PAD * sy
-            val shadowDst = RectF(
-                fitted.x - padX,
-                fitted.y - padY,
-                fitted.right + padX,
-                fitted.bottom + padY,
-            )
-            canvas.drawBitmap(shadowBmp, null, shadowDst, paint)
-
-            // 2. Static tinted shell
-            val shellDst = RectF(fitted.x, fitted.y, fitted.right, fitted.bottom)
-            canvas.drawBitmap(tintedShell, null, shellDst, paint)
-
-            // 3. Tape spools + window shade + reels in cassette source coordinate space
+            // 1-3. Pure vector cassette: soft drop shadow, tinted shell, label, tape window,
+            // progress-accurate tape spools and reels (same renderer as the Compose views).
             canvas.save()
             canvas.translate(fitted.x, fitted.y)
             canvas.scale(sx, sy)
-
-            val win = CassetteModel.WIN
-            val (rl, rr) = CassetteModel.spoolRadii(progress)
-            val winRect = RectF(win[0], win[1], win[2], win[3])
-            val winPath = Path().apply {
-                addRoundRect(winRect, CassetteModel.WIN_RADIUS, CassetteModel.WIN_RADIUS, Path.Direction.CW)
-            }
-
-            // Draw spools into an offscreen layer so window shade applies with SrcAtop cleanly.
-            val layerId = canvas.saveLayer(winRect, null)
-            canvas.clipPath(winPath)
-            val (lx, ly) = CassetteModel.REEL_LEFT
-            val (rx, ry) = CassetteModel.REEL_RIGHT
-            val tapePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            tapePaint.shader = buildTapeShader(lx, ly)
-            canvas.drawCircle(lx, ly, rl, tapePaint)
-            tapePaint.shader = buildTapeShader(rx, ry)
-            canvas.drawCircle(rx, ry, rr, tapePaint)
-
-            val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = buildWindowShadeShader(win[1], win[3])
-                xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
-            }
-            canvas.drawRect(winRect, shadePaint)
-            canvas.restoreToCount(layerId)
-
-            // Reels
-            canvas.drawBitmap(art.reelLeft, CassetteArt.REEL_LEFT_ORIGIN.first, CassetteArt.REEL_LEFT_ORIGIN.second, paint)
-            canvas.drawBitmap(art.reelRight, CassetteArt.REEL_RIGHT_ORIGIN.first, CassetteArt.REEL_RIGHT_ORIGIN.second, paint)
+            CassetteVector.draw(canvas, cassetteStyle, progress, 0f, true)
             canvas.restore()
 
             // 4. Label cover art thumbnail + 2-line track text
@@ -232,37 +181,6 @@ object CassetteNotificationArt {
             coverBmp?.recycle()
             out.recycle()
         }
-    }
-
-    private fun buildTapeShader(cx: Float, cy: Float): RadialGradient {
-        val rMax = CassetteModel.SPOOL_R_MAX
-        val n = 120
-        val colors = IntArray(n + 1)
-        val stops = FloatArray(n + 1)
-        for (i in 0..n) {
-            val d = rMax * i / n
-            val s = 0.5f + 0.5f * cos(d / 8.4f * 2f * PI.toFloat())
-            val r = (120f + (180f - 120f) * s).roundToInt().coerceIn(0, 255)
-            val g = (78f + (125f - 78f) * s).roundToInt().coerceIn(0, 255)
-            val b = (30f + (65f - 30f) * s).roundToInt().coerceIn(0, 255)
-            colors[i] = Color.rgb(r, g, b)
-            stops[i] = d / rMax
-        }
-        return RadialGradient(cx, cy, rMax, colors, stops, Shader.TileMode.CLAMP)
-    }
-
-    private fun buildWindowShadeShader(y0: Float, y1: Float): LinearGradient {
-        val n = 24
-        val colors = IntArray(n + 1)
-        val stops = FloatArray(n + 1)
-        for (i in 0..n) {
-            val t = i / n.toFloat()
-            val shade = 1f - 0.38f * ((0.18f - t) / 0.18f).coerceIn(0f, 1f) - 0.42f * ((t - 0.82f) / 0.18f).coerceIn(0f, 1f)
-            val alpha = ((1f - shade).coerceIn(0f, 1f) * 255f).roundToInt()
-            colors[i] = Color.argb(alpha, 0, 0, 0)
-            stops[i] = t
-        }
-        return LinearGradient(0f, y0, 0f, y1, colors, stops, Shader.TileMode.CLAMP)
     }
 
     private fun decodeSampledCover(bytes: ByteArray?, targetSize: Int): Bitmap? {

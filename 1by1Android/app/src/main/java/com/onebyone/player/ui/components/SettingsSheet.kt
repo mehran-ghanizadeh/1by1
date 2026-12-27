@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,12 +47,11 @@ import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.ui.theme.LocalOneByOnePalette
 import com.onebyone.player.ui.theme.OneByOneFonts
 import com.onebyone.player.ui.theme.OneByOneThemes
-import com.onebyone.player.ui.cassette.CassetteShellColor
 import kotlin.math.roundToInt
 
 /**
  * Options page laid out like 1by1Rust render_settings():
- * full-page bg, back arrow + "Options" title, left category sidebar with right border,
+ * full-page bg, back arrow + "Options" title, horizontal category tab strip at the top,
  * content pane with section labels, segmented System/Dark/Light row, two-column theme
  * colour dropdowns, zoom and item-height steppers with percentage and Reset.
  */
@@ -68,7 +68,6 @@ fun SettingsSheet(
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
-    onSelectCassetteShell: (String) -> Unit = {},
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -83,7 +82,7 @@ fun SettingsSheet(
         Triple("Display", "Display", WinIcons.Sun),
         Triple("Font", "Font", WinIcons.Font),
         Triple("Folder & MIDI", "Audio", WinIcons.Audio),
-        Triple("Integration", "Integration", WinIcons.Integration),
+        Triple("Application", "Application", WinIcons.Application),
     )
 
     Column(
@@ -118,26 +117,25 @@ fun SettingsSheet(
             )
         }
 
-        Row(modifier = Modifier.fillMaxWidth().weight(1f)) {
-            // sidebar
-            Column(
-                modifier = Modifier
-                    .width(104.dp)
-                    .fillMaxHeight()
-                    .padding(end = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                tabs.forEachIndexed { idx, tab ->
-                    val selected = idx == selectedTab
-                    val color = if (selected) palette.accent else palette.fg
+        // horizontal tab strip at the top (replaces the former left sidebar)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            tabs.forEachIndexed { idx, tab ->
+                val selected = idx == selectedTab
+                val color = if (selected) palette.accent else palette.fg
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                        .then(if (selected) Modifier.background(palette.accent.copy(alpha = 0.12f)) else Modifier)
+                        .flatClickable { selectedTab = idx }
+                        .padding(start = 10.dp, end = 10.dp, top = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(30.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .then(if (selected) Modifier.background(palette.accent.copy(alpha = 0.22f)) else Modifier)
-                            .flatClickable { selectedTab = idx }
-                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -148,52 +146,59 @@ fun SettingsSheet(
                             fontSize = 12.5.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            softWrap = false,
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(if (selected) palette.accent else Color.Transparent),
+                    )
                 }
             }
-            Box(Modifier.width(1.dp).fillMaxHeight().background(palette.subtle))
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(palette.subtle))
 
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .padding(start = 8.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = tabs[selectedTab].first,
-                    color = palette.fg,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(bottom = 4.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(top = 10.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = tabs[selectedTab].first,
+                color = palette.fg,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+            when (selectedTab) {
+                0 -> DisplaySection(
+                    settings = settings,
+                    systemDark = systemDark,
+                    onSelectTheme = onSelectTheme,
+                    onUiScaleChange = onUiScaleChange,
+                    onListItemHeightChange = onListItemHeightChange,
+                    onSelectNotificationArtwork = onSelectNotificationArtwork,
+                    onToggleLockscreenCassette = onToggleLockscreenCassette,
+                    onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
                 )
-                when (selectedTab) {
-                    0 -> DisplaySection(
-                        settings = settings,
-                        systemDark = systemDark,
-                        onSelectTheme = onSelectTheme,
-                        onUiScaleChange = onUiScaleChange,
-                        onListItemHeightChange = onListItemHeightChange,
-                        onSelectCassetteShell = onSelectCassetteShell,
-                        onSelectNotificationArtwork = onSelectNotificationArtwork,
-                        onToggleLockscreenCassette = onToggleLockscreenCassette,
-                        onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
-                    )
-                    1 -> FontSection(settings, onSelectEnglishFont, onSelectPersianFont)
-                    2 -> FolderMidiSection(
-                        settings = settings,
-                        hasStoragePermission = hasStoragePermission,
-                        onToggleHeadsetAutoPlay = onToggleHeadsetAutoPlay,
-                        onOpenStorageRoot = { onDismiss(); onOpenStorageRoot() },
-                        onRequestStoragePermission = { onDismiss(); onRequestStoragePermission() },
-                        onPickSoundFont = { onDismiss(); onPickSoundFont() },
-                        onResetSoundFont = onResetSoundFont,
-                    )
-                    else -> IntegrationSection(onExitApp = onExitApp)
-                }
+                1 -> FontSection(settings, onSelectEnglishFont, onSelectPersianFont)
+                2 -> FolderMidiSection(
+                    settings = settings,
+                    hasStoragePermission = hasStoragePermission,
+                    onToggleHeadsetAutoPlay = onToggleHeadsetAutoPlay,
+                    onOpenStorageRoot = { onDismiss(); onOpenStorageRoot() },
+                    onRequestStoragePermission = { onDismiss(); onRequestStoragePermission() },
+                    onPickSoundFont = { onDismiss(); onPickSoundFont() },
+                    onResetSoundFont = onResetSoundFont,
+                )
+                else -> ApplicationSection(onExitApp = onExitApp)
             }
         }
     }
@@ -212,7 +217,6 @@ private fun DisplaySection(
     onSelectTheme: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
     onListItemHeightChange: (Int) -> Unit = {},
-    onSelectCassetteShell: (String) -> Unit = {},
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -269,9 +273,6 @@ private fun DisplaySection(
             )
         }
     }
-
-    Spacer(Modifier.height(4.dp))
-    CassetteShellSelector(settings.cassetteShell, onSelectCassetteShell)
 
     Spacer(Modifier.height(8.dp))
     SectionLabel("Notification artwork")
@@ -578,12 +579,6 @@ private fun SettingsActionRow(
     }
 }
 
-private fun shellSwatchColor(c: CassetteShellColor): Color {
-    val s = c.swatchRgb
-    return Color(s[0] / 255f, s[1] / 255f, s[2] / 255f, 1f)
-}
-
-
 /** Small colour dot previewing a colour theme (theme background with its accent dot). */
 @Composable
 private fun ThemeSwatchDot(p: com.onebyone.player.ui.theme.OneByOnePalette) {
@@ -594,37 +589,6 @@ private fun ThemeSwatchDot(p: com.onebyone.player.ui.theme.OneByOnePalette) {
             .background(p.bg)
             .border(1.5.dp, p.accent, CircleShape),
     )
-}
-
-/** Small colour dot for a cassette shell colour (Random = four colour quarters). */
-@Composable
-private fun ShellSwatchDot(opt: CassetteShellColor) {
-    val palette = LocalOneByOnePalette.current
-    if (opt == CassetteShellColor.Random) {
-        Column(
-            Modifier
-                .size(14.dp)
-                .clip(CircleShape)
-                .border(1.dp, palette.subtle, CircleShape),
-        ) {
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Ivory)))
-                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Burgundy)))
-            }
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Forest)))
-                Box(Modifier.weight(1f).fillMaxHeight().background(shellSwatchColor(CassetteShellColor.Cobalt)))
-            }
-        }
-    } else {
-        Box(
-            Modifier
-                .size(14.dp)
-                .clip(CircleShape)
-                .background(shellSwatchColor(opt))
-                .border(1.dp, palette.subtle, CircleShape),
-        )
-    }
 }
 
 /**
@@ -645,18 +609,19 @@ private fun ColourDropdownRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // Label keeps its full intrinsic width (never truncated); the dropdown takes the rest.
         Text(
             text = label,
             color = palette.fg.copy(alpha = 0.7f),
             fontSize = 12.5.sp,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            softWrap = false,
         )
-        Box {
+        Box(modifier = Modifier.weight(1f)) {
             Row(
                 modifier = Modifier
-                    .widthIn(min = 124.dp, max = 176.dp)
+                    .fillMaxWidth()
+                    .widthIn(min = 150.dp)
                     .height(30.dp)
                     .clip(RoundedCornerShape(4.dp))
                     .border(1.dp, if (expanded) palette.accent else palette.subtle, RoundedCornerShape(4.dp))
@@ -681,7 +646,7 @@ private fun ColourDropdownRow(
                 onDismissRequest = { expanded = false },
                 modifier = Modifier
                     .background(palette.bg)
-                    .widthIn(min = 176.dp),
+                    .widthIn(min = 220.dp),
             ) {
                 menuContent { expanded = false }
             }
@@ -722,29 +687,6 @@ private fun ColourDropdownItem(
         )
         Box(Modifier.width(14.dp), contentAlignment = Alignment.Center) {
             if (selected) Text("\u2713", color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-/** Settings -> Display: "Cassette shell" compact dropdown (Random + 8 fixed plastic colours with swatches). */
-@Composable
-private fun CassetteShellSelector(currentName: String, onSelect: (String) -> Unit) {
-    val current = CassetteShellColor.fromSetting(currentName)
-    ColourDropdownRow(
-        label = "Cassette shell",
-        selectedName = current.settingName,
-        selectedSwatch = { ShellSwatchDot(current) },
-    ) { close ->
-        CassetteShellColor.OPTIONS.forEach { opt ->
-            ColourDropdownItem(
-                name = opt.settingName,
-                selected = opt == current,
-                swatch = { ShellSwatchDot(opt) },
-                onClick = {
-                    close()
-                    onSelect(opt.settingName)
-                },
-            )
         }
     }
 }
@@ -823,9 +765,9 @@ private fun StepperButton(label: String, enabled: Boolean, onClick: () -> Unit) 
     }
 }
 
-/** Settings -> Integration (Android only): Exit fully closes the app, including background playback. */
+/** Settings -> Application (Android only): Exit fully closes the app, including background playback. */
 @Composable
-private fun IntegrationSection(onExitApp: () -> Unit) {
+private fun ApplicationSection(onExitApp: () -> Unit) {
     val palette = LocalOneByOnePalette.current
     SectionLabel("Application")
     Row(

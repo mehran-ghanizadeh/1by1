@@ -115,7 +115,8 @@ pub struct PlayerState {
     pub taskbar_progress: bool,
     /// Pin to top: keep the window above other windows.
     pub always_on_top: bool,
-    /// Cassette plastic-shell colour setting ("Random" or a fixed colour name).
+    /// Deprecated legacy cassette-shell setting, preserved only for settings.json round-trips.
+    #[allow(dead_code)]
     pub cassette_shell: String,
     pub window_mode: super::settings::WindowMode,
     pub window_rect: Option<crate::platform::SavedWindowRect>,
@@ -435,13 +436,6 @@ impl PlayerState {
         }
     }
 
-    pub fn set_cassette_shell(&mut self, name: &str) {
-        let name = crate::ui::cassette::CassetteShellColor::sanitize_setting(name);
-        if self.cassette_shell != name {
-            self.cassette_shell = name.to_string();
-            self.persist();
-        }
-    }
 
     pub fn stop(&mut self) {
         self.notice = None;

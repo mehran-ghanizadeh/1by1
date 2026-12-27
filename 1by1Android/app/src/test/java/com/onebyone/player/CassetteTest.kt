@@ -4,7 +4,9 @@ import com.onebyone.player.ui.cassette.CassetteHueTracker
 import com.onebyone.player.ui.cassette.CassetteModel
 import com.onebyone.player.ui.cassette.CassetteShellColor
 import com.onebyone.player.ui.cassette.CassetteShellRecolor
-import com.onebyone.player.ui.cassette.CassetteShellTracker
+import com.onebyone.player.ui.cassette.CassettePalette
+import com.onebyone.player.ui.cassette.CassetteStyle
+import com.onebyone.player.ui.cassette.CassetteVector
 import com.onebyone.player.ui.cassette.CRect
 import com.onebyone.player.ui.cassette.TrackColorHash
 import org.junit.Assert.assertEquals
@@ -161,7 +163,8 @@ class CassetteTest {
     // ---------------- cassette shell colours ----------------
 
     @Test
-    fun shellSettingNamesParseAndUnknownFallsBackToRandom() {
+    fun legacyShellSettingNamesStillParseWithoutErrors() {
+        // The Settings "Cassette shell" choice was removed, but legacy stored values must still parse safely.
         assertEquals(CassetteShellColor.Random, CassetteShellColor.fromSetting("Random"))
         for (c in CassetteShellColor.OPTIONS) {
             assertEquals(c, CassetteShellColor.fromSetting(c.settingName))
@@ -172,68 +175,30 @@ class CassetteTest {
         assertEquals(CassetteShellColor.Random, CassetteShellColor.fromSetting(null))
         assertEquals("Random", CassetteShellColor.sanitizeSetting("legacy"))
         assertEquals("Ivory", CassetteShellColor.sanitizeSetting(" ivory "))
-        assertEquals(9, CassetteShellColor.OPTIONS.size)
-        assertEquals(8, CassetteShellColor.FIXED.size)
-        assertFalse(CassetteShellColor.FIXED.contains(CassetteShellColor.Random))
-        assertEquals(listOf(76, 68, 100), CassetteShellColor.Slate.swatchRgb.toList())
-        assertEquals(listOf(226, 216, 190), CassetteShellColor.Ivory.swatchRgb.toList())
-        assertNull(CassetteShellColor.Slate.baseRgb)
     }
 
     @Test
-    fun randomShellNeverRepeatsPrevious() {
-        val rnd = Random(7)
-        var prev: CassetteShellColor? = null
-        repeat(500) {
-            val next = CassetteShellColor.randomForTrack(prev, rnd)
-            assertTrue(CassetteShellColor.FIXED.contains(next))
-            if (prev != null) assertTrue(next != prev)
-            prev = next
+    fun settingsDisplayNoLongerOffersCassetteShellChoice() {
+        val src = findSource("ui/components/SettingsSheet.kt")
+        assertFalse("Cassette shell dropdown must be removed from Settings", src.contains("Cassette shell"))
+        assertFalse(src.contains("CassetteShellSelector"))
+        assertFalse(src.contains("onSelectCassetteShell"))
+        val main = findSource("MainActivity.kt")
+        assertFalse(main.contains("onSelectCassetteShell"))
+    }
+
+    private fun findSource(rel: String): String {
+        var dir: java.io.File? = java.io.File(System.getProperty("user.dir") ?: ".").absoluteFile
+        while (dir != null) {
+            for (base in listOf("src/main/java/com/onebyone/player/", "app/src/main/java/com/onebyone/player/")) {
+                val f = java.io.File(dir, base + rel)
+                if (f.isFile) return f.readText()
+            }
+            dir = dir.parentFile
         }
+        throw AssertionError("source not found: " + rel)
     }
 
-    @Test
-    fun shellTrackerFollowsRandomPerTrackAndFixedPreference() {
-        val t = CassetteShellTracker()
-        val rnd = Random(3)
-        assertEquals(CassetteShellColor.Slate, t.shell)
-        assertTrue(t.syncTrack("a.mp3", rnd))
-        val first = t.shell
-        assertTrue(first != CassetteShellColor.Slate)
-        assertFalse(t.syncTrack("a.mp3", rnd))
-        assertEquals(first, t.shell)
-        t.syncTrack("b.mp3", rnd)
-        assertTrue(t.shell != first)
-        // Fixed colour applies immediately.
-        assertTrue(t.setPreference("Ivory"))
-        assertEquals(CassetteShellColor.Ivory, t.shell)
-        t.syncTrack("c.mp3", rnd)
-        assertEquals(CassetteShellColor.Ivory, t.shell)
-        // Switching to Random keeps the current colour until the next track.
-        assertFalse(t.setPreference("Random"))
-        assertEquals(CassetteShellColor.Ivory, t.shell)
-        t.syncTrack(null, rnd)
-        t.syncTrack("c.mp3", rnd)
-        assertTrue(t.shell != CassetteShellColor.Ivory)
-    }
-
-    @Test
-    fun shellRecolourKeepsShadingAndOutlinesAreDarker() {
-        val base = CassetteShellColor.Ivory.baseRgb!!
-        val ref = 70f
-        val body = CassetteShellRecolor.recolorShell(76, 68, 100, 1f, base, ref)
-        val outline = CassetteShellRecolor.recolorShell(30, 24, 44, 1f, base, ref)
-        assertTrue(CassetteShellRecolor.luminance(outline[0], outline[1], outline[2]) < CassetteShellRecolor.luminance(body[0], body[1], body[2]))
-        // Coverage 0 leaves the pixel unchanged.
-        assertEquals(listOf(76, 68, 100), CassetteShellRecolor.recolorShell(76, 68, 100, 0f, base, ref).toList())
-        // Silver screw (light neutral) and orange band are protected; dark purple outline is not.
-        assertTrue(CassetteShellRecolor.isShellProtectedPixel(200, 200, 205))
-        assertTrue(CassetteShellRecolor.isShellProtectedPixel(230, 120, 30))
-        assertFalse(CassetteShellRecolor.isShellProtectedPixel(30, 24, 44))
-        // Purple body is shell plastic; transparent pixel is not.
-        assertTrue(CassetteShellRecolor.isShellPlasticPixel(255, 76, 68, 100))
-        assertFalse(CassetteShellRecolor.isShellPlasticPixel(0, 76, 68, 100))
-    }
 
     // ---------------- deterministic track colours (content fingerprint) ----------------
 
@@ -249,7 +214,6 @@ class CassetteTest {
         assertEquals(TrackColorHash.trackColorHash("song.mp3"), TrackColorHash.trackColorHash("  SONG.Mp3 "))
         assertEquals(0xb8c0ad8e515bf61cUL, TrackColorHash.trackColorHash("آهنگ فارسی.mp3"))
         assertEquals(223f, TrackColorHash.labelHue(TrackColorHash.trackColorHash("a.mp3")), 0f)
-        assertEquals(CassetteShellColor.Charcoal, TrackColorHash.randomShell(TrackColorHash.trackColorHash("a.mp3")))
     }
 
     @Test
@@ -279,8 +243,9 @@ class CassetteTest {
         val ha = TrackColorHash.contentHashOfFile(a)!!
         val hb = TrackColorHash.contentHashOfFile(b)!!
         assertEquals(ha, hb)
-        assertEquals(TrackColorHash.labelHue(ha), TrackColorHash.labelHue(hb), 0f)
-        assertEquals(TrackColorHash.randomShell(ha), TrackColorHash.randomShell(hb))
+        assertEquals(CassetteStyle(ha), CassetteStyle(hb))
+        assertEquals(CassettePalette.shellIndex(ha), CassettePalette.shellIndex(hb))
+        assertEquals(CassettePalette.tapeIndex(ha), CassettePalette.tapeIndex(hb))
         // Repeated reads are stable.
         assertEquals(ha, TrackColorHash.contentHashOfFile(a))
         // Different content (one byte changed in the tail) changes the hash.
@@ -294,25 +259,194 @@ class CassetteTest {
         assertNull(TrackColorHash.contentHashOfFile(java.io.File(tempDir, "does-not-exist.mp3")))
     }
 
+    // ---------------- shared cross-platform hash palette (32 shells, 144 label colourways, 10 tapes) ----------------
+
     @Test
-    fun derivedColoursAreSpreadAcrossTracks() {
-        val hues = HashSet<Float>()
-        val shells = HashSet<CassetteShellColor>()
-        for (i in 0 until 400) {
-            val h = TrackColorHash.trackColorHash("song_$i.mp3")
-            val hue = TrackColorHash.labelHue(h)
-            assertTrue(hue >= 0f && hue < 360f)
-            hues.add(hue)
-            val s = TrackColorHash.randomShell(h)
-            assertTrue(CassetteShellColor.FIXED.contains(s))
-            shells.add(s)
-        }
-        assertTrue("hues should spread: " + hues.size, hues.size > 200)
-        assertEquals(8, shells.size)
-        assertEquals(
-            listOf(CassetteShellColor.Slate, CassetteShellColor.Charcoal, CassetteShellColor.Ivory, CassetteShellColor.Cobalt,
-                CassetteShellColor.Burgundy, CassetteShellColor.Forest, CassetteShellColor.Amber, CassetteShellColor.Smoke),
-            CassetteShellColor.FIXED,
+    fun sharedShellPaletteHas32ExactColours() {
+        assertEquals(32, CassettePalette.SHELL_PALETTE.size)
+        assertEquals(32, CassettePalette.SHELL_NAMES.size)
+        val expected = listOf(
+            listOf(72, 65, 96), listOf(52, 54, 62), listOf(216, 208, 192), listOf(44, 72, 128),
+            listOf(112, 42, 54), listOf(46, 86, 66), listOf(132, 86, 42), listOf(96, 98, 108),
+            listOf(36, 52, 88), listOf(54, 96, 118), listOf(38, 92, 92), listOf(62, 104, 88),
+            listOf(86, 98, 56), listOf(108, 96, 68), listOf(148, 98, 58), listOf(142, 68, 48),
+            listOf(128, 48, 44), listOf(124, 58, 76), listOf(92, 52, 86), listOf(68, 54, 108),
+            listOf(78, 92, 124), listOf(84, 108, 116), listOf(70, 96, 74), listOf(118, 74, 52),
+            listOf(88, 62, 48), listOf(116, 102, 94), listOf(176, 168, 154), listOf(188, 192, 198),
+            listOf(60, 68, 78), listOf(98, 66, 92), listOf(122, 88, 62), listOf(50, 78, 98),
         )
+        assertEquals(expected, CassettePalette.SHELL_PALETTE.map { it.toList() })
+        assertEquals(32, expected.toSet().size)
+        // Default (no track) = index 0 Slate.
+        assertEquals(0, CassetteStyle(null).shellIndex)
+        assertEquals(listOf(72, 65, 96), CassetteVector.shellBaseRgb(CassetteStyle(null).shellIndex).toList())
+        // Every shell is reachable and borders / frames stay a darker shade of the chosen shell colour.
+        val seen = HashSet<Int>()
+        for (i in 0 until 4000) seen.add(CassettePalette.shellIndex(TrackColorHash.trackColorHash("song_$i.mp3")))
+        assertEquals(32, seen.size)
+        for (i in 0 until 32) {
+            val base = CassetteVector.shellBaseRgb(i)
+            assertEquals(expected[i], base.toList())
+            assertTrue("border $i darker", CassetteVector.luminance(CassetteVector.shellBorderRgb(i)) < CassetteVector.luminance(base))
+            assertTrue("frame $i darker", CassetteVector.luminance(CassetteVector.windowFrameRgb(i)) < CassetteVector.luminance(base))
+        }
+    }
+
+    @Test
+    fun unsigned64BitHashIndicesMatchRustU64() {
+        // Hashes with the sign bit set must be treated as unsigned (Rust u64), not as negative Longs.
+        val signed = longArrayOf(-1L, Long.MIN_VALUE, -12345678901234567L, 0x43f73561741536a7L, 0xf52a15e9a9b5e89bUL.toLong())
+        for (v in signed) {
+            val h = v.toULong()
+            assertEquals((h % 32UL).toInt(), CassettePalette.shellIndex(h))
+            assertEquals(((h shr 24) % 10UL).toInt(), CassettePalette.tapeIndex(h))
+            assertEquals(((h shr 8) % 36UL).toInt(), CassettePalette.labelHueIndex(h))
+            assertEquals(((h shr 16) % 4UL).toInt(), CassettePalette.labelToneIndex(h))
+        }
+        assertEquals(31, CassettePalette.shellIndex((-1L).toULong()))
+        assertEquals((0xFFFFFFFFFFFFFFFFUL shr 24).let { (it % 10UL).toInt() }, CassettePalette.tapeIndex((-1L).toULong()))
+        // Known shared file-name hashes.
+        val a = TrackColorHash.trackColorHash("a.mp3")
+        assertEquals(0x43f73561741536a7UL, a)
+        assertEquals((a % 32UL).toInt(), CassettePalette.shellIndex(a))
+        assertTrue(CassettePalette.shellIndex(a) in 0 until 32)
+    }
+
+    @Test
+    fun labelColourwaysAre144AndContrastGuardShiftsClashingHues() {
+        assertEquals(144, CassettePalette.LABEL_COLORWAYS)
+        val hueSlots = HashSet<Int>()
+        val tones = HashSet<Int>()
+        val combos = HashSet<Pair<Int, Int>>()
+        var shifted = 0
+        var unshifted = 0
+        for (i in 0 until 6000) {
+            val h = TrackColorHash.trackColorHash("track_$i.flac")
+            val hi = CassettePalette.labelHueIndex(h)
+            val ti = CassettePalette.labelToneIndex(h)
+            hueSlots.add(hi); tones.add(ti); combos.add(hi to ti)
+            val baseHue = hi * 10f
+            val shell = CassettePalette.SHELL_PALETTE[CassettePalette.shellIndex(h)]
+            val hsv = CassetteModel.rgbToHsv(shell[0], shell[1], shell[2])
+            val hue = CassettePalette.labelHue(h)
+            if (hsv[1] > 0.20f && CassetteModel.hueDistance(baseHue, hsv[0]) < 28f) {
+                assertEquals((baseHue + 150f) % 360f, hue, 1e-3f)
+                shifted++
+            } else {
+                assertEquals(baseHue, hue, 0f)
+                unshifted++
+            }
+            val up = CassetteVector.upperLabelRgb(h)
+            val lo = CassetteVector.lowerLabelRgb(h)
+            assertTrue(CassetteVector.luminance(up) > CassetteVector.luminance(lo))
+            val upHsv = CassetteModel.rgbToHsv(up[0], up[1], up[2])
+            assertTrue("upper pastel", upHsv[1] <= 0.25f && upHsv[2] > 0.9f)
+        }
+        assertEquals(36, hueSlots.size)
+        assertEquals(4, tones.size)
+        assertEquals(144, combos.size)
+        assertTrue("contrast guard triggers sometimes", shifted > 0)
+        assertTrue("and not always", unshifted > 0)
+        // Tone table: check saturation / value of each tone on a hash whose label hue is not shifted.
+        val toneSV = arrayOf(
+            floatArrayOf(0.80f, 0.96f, 0.18f, 0.98f),
+            floatArrayOf(0.68f, 0.90f, 0.22f, 0.97f),
+            floatArrayOf(0.88f, 0.86f, 0.15f, 0.98f),
+            floatArrayOf(0.56f, 0.94f, 0.24f, 0.97f),
+        )
+        val checked = BooleanArray(4)
+        for (i in 0 until 6000) {
+            val h = TrackColorHash.trackColorHash("track_$i.flac")
+            val ti = CassettePalette.labelToneIndex(h)
+            if (checked[ti]) continue
+            val hue = CassettePalette.labelHue(h)
+            val lo = CassetteModel.rgbToHsv(CassetteVector.lowerLabelRgb(h).let { it[0] } , CassetteVector.lowerLabelRgb(h)[1], CassetteVector.lowerLabelRgb(h)[2])
+            val upRgb = CassetteVector.upperLabelRgb(h)
+            val up = CassetteModel.rgbToHsv(upRgb[0], upRgb[1], upRgb[2])
+            assertEquals("tone $ti lower s", toneSV[ti][0], lo[1], 0.02f)
+            assertEquals("tone $ti lower v", toneSV[ti][1], lo[2], 0.02f)
+            assertEquals("tone $ti upper s", toneSV[ti][2], up[1], 0.02f)
+            assertEquals("tone $ti upper v", toneSV[ti][3], up[2], 0.02f)
+            assertTrue(CassetteModel.hueDistance(lo[0], hue) < 3f)
+            checked[ti] = true
+        }
+        assertTrue(checked.all { it })
+        // No track: classic cream upper and orange lower.
+        assertEquals(listOf(249, 248, 226), CassetteVector.upperLabelRgb(null).toList())
+        assertEquals(listOf(250, 149, 50), CassetteVector.lowerLabelRgb(null).toList())
+    }
+
+    @Test
+    fun tapePaletteHas10ClassicColoursDrivenByHashBits24() {
+        assertEquals(10, CassettePalette.TAPE_PALETTE.size)
+        val expectedDark = listOf(
+            listOf(176, 158, 128), listOf(116, 72, 34), listOf(138, 104, 78), listOf(28, 28, 34), listOf(104, 30, 42),
+            listOf(148, 78, 40), listOf(168, 76, 22), listOf(30, 46, 86), listOf(68, 72, 80), listOf(46, 48, 54),
+        )
+        val expectedLight = listOf(
+            listOf(214, 198, 168), listOf(150, 102, 52), listOf(174, 138, 110), listOf(52, 52, 62), listOf(138, 50, 64),
+            listOf(184, 108, 64), listOf(204, 106, 42), listOf(52, 72, 118), listOf(98, 102, 112), listOf(72, 76, 84),
+        )
+        for (i in 0 until 10) {
+            val (d, l) = CassetteVector.tapeColors(i)
+            assertEquals("dark $i", expectedDark[i], d.toList())
+            assertEquals("light $i", expectedLight[i], l.toList())
+            assertTrue("light brighter than dark $i", CassetteVector.luminance(l) > CassetteVector.luminance(d))
+        }
+        // Default when no track is loaded: index 1 Classic Brown.
+        assertEquals(1, CassetteStyle(null).tapeIndex)
+        assertEquals(listOf(116, 72, 34), CassetteVector.tapeColors(CassetteStyle(null).tapeIndex).first.toList())
+        val seen = HashSet<Int>()
+        for (i in 0 until 4000) {
+            val h = TrackColorHash.trackColorHash("song_$i.mp3")
+            val t = CassetteStyle(h).tapeIndex
+            assertEquals(((h shr 24) % 10UL).toInt(), t)
+            seen.add(t)
+        }
+        assertEquals(10, seen.size)
+        // Bits 0..23 do not influence the tape index; bits 24+ do.
+        val base = 0x123456789A000000UL
+        for (low in listOf(0UL, 0xFFFFFFUL, 0x123456UL)) {
+            assertEquals(CassettePalette.tapeIndex(base), CassettePalette.tapeIndex(base or low))
+        }
+    }
+
+    // ---- pure vector cassette renderer ----
+
+    @Test
+    fun vectorGeometryKeepsOverlayAlignment() {
+        // Reel holes are centred on the reel centres used by the spool / reel overlay.
+        assertTrue(CassetteVector.REEL_HOLE_R > CassetteModel.REEL_DISK_R)
+        assertTrue(CassetteVector.REEL_OUTER_R <= CassetteVector.REEL_HOLE_R)
+        assertTrue(CassetteVector.REEL_RING_INNER_R < CassetteVector.REEL_OUTER_R)
+        assertTrue(CassetteVector.REEL_TOOTH_TIP_R < CassetteVector.REEL_RING_INNER_R)
+        assertEquals(6, CassetteVector.reelToothAngles().size)
+        val angles = CassetteVector.reelToothAngles()
+        for (i in 1 until angles.size) assertEquals(60f, angles[i] - angles[i - 1], 1e-3f)
+        // Central cavity equals the window interior the tape was always clipped to.
+        assertEquals(CassetteModel.WIN.toList(), CassetteVector.CAVITY.toList())
+        // Label contains the cover thumbnail and both text lines.
+        val full = CRect(0f, 0f, CassetteModel.SRC_W, CassetteModel.SRC_H)
+        val cover = CassetteModel.labelCoverRect(full)
+        assertTrue(cover.x > CassetteVector.LABEL_L && cover.y > CassetteVector.LABEL_T)
+        assertTrue(cover.bottom < CassetteVector.LABEL_SPLIT_Y)
+        for (line in 0..1) {
+            val r = CassetteModel.labelLineRect(full, line)
+            assertTrue(r.x > CassetteVector.LABEL_L && r.right < CassetteVector.LABEL_R)
+            assertTrue(r.bottom <= CassetteVector.LABEL_SPLIT_Y)
+        }
+        // Trapezoid widens towards the bottom and stays inside the shell.
+        val (tl, tr) = CassetteVector.trapezoidEdges(CassetteVector.TRAP_TOP_Y)
+        val (bl, br) = CassetteVector.trapezoidEdges(CassetteVector.TRAP_BOT_Y)
+        assertTrue(bl < tl && br > tr)
+        assertTrue(bl > CassetteVector.SHELL_L && br < CassetteVector.SHELL_R)
+        for ((hx, hy) in CassetteVector.CAPSTAN_HOLES + CassetteVector.GUIDE_HOLES) {
+            val (l, r) = CassetteVector.trapezoidEdges(hy)
+            assertTrue(hx > l && hx < r)
+        }
+        for ((sx, sy) in CassetteVector.SCREWS) {
+            assertTrue(sx > CassetteVector.SHELL_L && sx < CassetteVector.SHELL_R)
+            assertTrue(sy > CassetteVector.SHELL_T && sy < CassetteVector.SHELL_B)
+        }
     }
 }

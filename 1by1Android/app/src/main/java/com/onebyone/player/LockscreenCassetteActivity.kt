@@ -248,7 +248,7 @@ private fun LockscreenCassetteContent(
         currentTrack != null && playback.positionMs > 0L -> CassetteMotion.Paused
         else -> CassetteMotion.Stopped
     }
-    val cassetteRes = rememberCassetteResources(currentTrack, settings.cassetteShell)
+    val cassetteRes = rememberCassetteResources(currentTrack)
     val reelAngle = rememberReelAngle(cassetteMotion)
     val progress = CassetteModel.progress(
         positionMs = playback.positionMs,

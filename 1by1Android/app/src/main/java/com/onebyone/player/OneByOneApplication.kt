@@ -6,9 +6,8 @@ import com.onebyone.player.audio.midi.MidiSoundFontManager
 import com.onebyone.player.data.SettingsRepository
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.TrackItem
-import com.onebyone.player.ui.cassette.CassetteShellColor
+import com.onebyone.player.ui.cassette.CassetteStyle
 import com.onebyone.player.ui.cassette.TrackColorFingerprint
-import com.onebyone.player.ui.cassette.TrackColorHash
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,9 +24,8 @@ class OneByOneApplication : Application() {
     val settingsFlow: StateFlow<PlayerSettings> = _settingsFlow.asStateFlow()
 
     private val cassetteLock = Any()
-    /** Last resolved colours, kept while playback is stopped (no track). */
-    private var lastHue: Float? = null
-    private var lastShell: CassetteShellColor = CassetteShellColor.Slate
+    /** Last resolved track hash (drives shell, label and tape colours), kept while playback is stopped (no track). */
+    private var lastHash: ULong? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -51,33 +49,28 @@ class OneByOneApplication : Application() {
     }
 
     /**
-     * Resolves the consistent (label hue, plastic shell colour) for [track] and [shellPreference]
+     * Resolves the consistent hash-driven cassette style (shell, label and tape colours) for [track],
      * shared between the main UI, lockscreen cassette, and media notification artwork.
      * Colours come from the track's content fingerprint (file-name hash as fallback), so the same
-     * song always gets the same colours, matching the Windows build.
+     * song always gets the same colours, matching the Windows build. The shell colour is always
+     * computed from the hash (the former Settings "Cassette shell" choice is ignored).
      * May read up to 64 KiB of the file on first use (cached afterwards): call off the main thread.
      */
-    fun resolveCassetteStyle(track: TrackItem?, shellPreference: String): Pair<Float?, CassetteShellColor> {
+    fun resolveCassetteStyle(track: TrackItem?): CassetteStyle {
         val hash = track?.let { TrackColorFingerprint.hashForTrack(this, it) }
-        return resolveFromHash(track != null, hash, shellPreference)
+        return resolveFromHash(track != null, hash)
     }
 
     /** Same as [resolveCassetteStyle] when only a track id / path / URI string is known. */
-    fun resolveCassetteStyle(trackKey: String?, shellPreference: String): Pair<Float?, CassetteShellColor> {
+    fun resolveCassetteStyle(trackKey: String?): CassetteStyle {
         val hash = trackKey?.let { TrackColorFingerprint.hashForKey(this, it) }
-        return resolveFromHash(trackKey != null, hash, shellPreference)
+        return resolveFromHash(trackKey != null, hash)
     }
 
-    private fun resolveFromHash(hasTrack: Boolean, hash: ULong?, shellPreference: String): Pair<Float?, CassetteShellColor> {
-        val pref = CassetteShellColor.fromSetting(shellPreference)
-        return synchronized(cassetteLock) {
-            if (hasTrack && hash != null) {
-                lastHue = TrackColorHash.labelHue(hash)
-                lastShell = if (pref == CassetteShellColor.Random) TrackColorHash.randomShell(hash) else pref
-            } else if (pref != CassetteShellColor.Random) {
-                lastShell = pref
-            }
-            lastHue to lastShell
+    private fun resolveFromHash(hasTrack: Boolean, hash: ULong?): CassetteStyle = synchronized(cassetteLock) {
+        if (hasTrack && hash != null) {
+            lastHash = hash
         }
+        CassetteStyle(lastHash)
     }
 }

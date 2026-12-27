@@ -78,9 +78,10 @@ pub struct Settings {
     pub taskbar_progress: bool,
     /// Keep the window above other windows ("Pin to top" titlebar toggle).
     pub always_on_top: bool,
-    /// Cassette plastic-shell colour: "Random" (default) or a fixed colour name
-    /// (Slate, Charcoal, Ivory, Cobalt, Burgundy, Forest, Amber, Smoke).
+    /// Deprecated: the cassette shell colour is always derived from the track's content hash.
+    /// Kept only so settings.json files written by older versions still load (and round-trip).
     #[serde(default = "default_cassette_shell")]
+    #[allow(dead_code)]
     pub cassette_shell: String,
     /// Active window/view mode: "Normal" | "ExpandedCassette" | "FloatingCassette".
     #[serde(default = "default_window_mode")]
@@ -222,7 +223,6 @@ impl Settings {
             self.eq_preset = crate::audio::eq::preset_for_gains(&self.eq_gain_array()).to_string();
         }
         self.theme = crate::ui::theme::sanitize_theme_name(&self.theme).to_string();
-        self.cassette_shell = crate::ui::cassette::CassetteShellColor::sanitize_setting(&self.cassette_shell).to_string();
         self.window_mode = WindowMode::sanitize_setting(&self.window_mode).to_string();
         self.list_item_height_pct = clamp_list_item_height_pct(self.list_item_height_pct);
         if self.window_width.is_some_and(|w| w <= 0) || self.window_height.is_some_and(|h| h <= 0) {
@@ -481,25 +481,23 @@ mod tests {
     }
 
     #[test]
-    fn cassette_shell_defaults_random_sanitizes_and_round_trips() {
+    fn deprecated_cassette_shell_setting_still_deserializes_any_value() {
         assert_eq!(Settings::default().cassette_shell, "Random");
         // Files written before the setting existed have no such key.
         let old: Settings = serde_json::from_str::<Settings>(r#"{ "volume": 0.5 }"#).unwrap().sanitized();
         assert_eq!(old.cassette_shell, "Random");
-        let unknown: Settings = serde_json::from_str::<Settings>(r#"{ "cassette_shell": "Neon" }"#).unwrap().sanitized();
-        assert_eq!(unknown.cassette_shell, "Random");
-        let lower: Settings = serde_json::from_str::<Settings>(r#"{ "cassette_shell": "ivory" }"#).unwrap().sanitized();
-        assert_eq!(lower.cassette_shell, "Ivory");
-
+        // Legacy values (known, unknown, wrong case) and even wrong types never fail loading.
+        for raw in [r#"{ "cassette_shell": "Neon" }"#, r#"{ "cassette_shell": "ivory" }"#, r#"{ "cassette_shell": "Burgundy" }"#] {
+            let loaded: Settings = serde_json::from_str::<Settings>(raw).unwrap().sanitized();
+            assert!(!loaded.cassette_shell.is_empty());
+        }
         let dir = std::env::temp_dir().join(format!("1by1-cassette-shell-setting-{}", std::process::id()));
         let path = dir.join("settings.json");
-        for name in ["Burgundy", "Random", "Smoke"] {
-            let s = Settings { cassette_shell: name.into(), ..Default::default() };
-            s.save_to(&path).unwrap();
-            let loaded = Settings::load_from(&path);
-            assert_eq!(loaded.cassette_shell, name);
-            assert_eq!(loaded, s);
-        }
+        let s = Settings { cassette_shell: "Smoke".into(), ..Default::default() };
+        s.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.cassette_shell, "Smoke");
+        assert_eq!(loaded, s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

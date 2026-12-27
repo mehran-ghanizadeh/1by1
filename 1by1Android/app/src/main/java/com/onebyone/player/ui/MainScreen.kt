@@ -182,7 +182,6 @@ fun MainScreen(
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
-    onSelectCassetteShell: (String) -> Unit = {},
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -306,7 +305,7 @@ fun MainScreen(
 
     // ---------------- animated cassette state ----------------
     val cassetteTrack = playback.currentTrack
-    val cassetteRes = rememberCassetteResources(cassetteTrack, settings.cassetteShell)
+    val cassetteRes = rememberCassetteResources(cassetteTrack)
     val cassetteStopped = cassetteTrack == null || (!playback.isPlaying && playback.positionMs == 0L)
     val cassetteMotion = when {
         playback.isPlaying -> CassetteMotion.Playing
@@ -678,6 +677,24 @@ fun MainScreen(
                                             }
                                         }
                                     }
+                                    val res = cassetteRes
+                                    if (res != null) {
+                                        CassetteImage(
+                                            res = res,
+                                            progress = cassetteProgress,
+                                            angleDeg = reelAngle,
+                                            modifier = Modifier
+                                                .size(width = miniCassetteWidth, height = 40.dp)
+                                                .flatClickable {
+                                                    cassetteExpanded = true
+                                                    contextTrack = null
+                                                    showEqSheet = false
+                                                    showSettingsSheet = false
+                                                },
+                                        )
+                                    }
+                                    // Narrow screens: Shuffle & Repeat sit at the very far right edge,
+                                    // after the mini cassette bar.
                                     if (compactTransport) {
                                         WinIconButton(
                                             if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
@@ -696,22 +713,6 @@ fun MainScreen(
                                             iconSize = 16.dp,
                                             tint = if (playback.shuffle) palette.accent else palette.fg,
                                             underline = playback.shuffle,
-                                        )
-                                    }
-                                    val res = cassetteRes
-                                    if (res != null) {
-                                        CassetteImage(
-                                            res = res,
-                                            progress = cassetteProgress,
-                                            angleDeg = reelAngle,
-                                            modifier = Modifier
-                                                .size(width = miniCassetteWidth, height = 40.dp)
-                                                .flatClickable {
-                                                    cassetteExpanded = true
-                                                    contextTrack = null
-                                                    showEqSheet = false
-                                                    showSettingsSheet = false
-                                                },
                                         )
                                     }
                                 }
@@ -742,9 +743,7 @@ fun MainScreen(
                                         tint = if (playback.shuffle) palette.accent else palette.fg,
                                         underline = playback.shuffle,
                                     )
-                                    if (cassetteRes != null) {
-                                        Spacer(Modifier.width(miniCassetteWidth))
-                                    }
+
                                 }
                             }
 
@@ -934,7 +933,6 @@ fun MainScreen(
                 onRequestStoragePermission = onRequestStoragePermission,
                 onPickSoundFont = onPickSoundFont,
                 onResetSoundFont = onResetSoundFont,
-                onSelectCassetteShell = onSelectCassetteShell,
                 onSelectNotificationArtwork = onSelectNotificationArtwork,
                 onToggleLockscreenCassette = onToggleLockscreenCassette,
                 onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,

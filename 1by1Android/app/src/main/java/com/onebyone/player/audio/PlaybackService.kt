@@ -106,8 +106,11 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
+        // Platform decoders first; FFmpeg extension renderer is the fallback for formats they reject.
+        renderersFactory.setExtensionRendererMode(TolerantPlayback.EXTENSION_RENDERER_MODE)
+
         val midiDataSourceFactory = MidiAwareDataSourceFactory(this, app.soundFontManager)
-        val mediaSourceFactory = DefaultMediaSourceFactory(midiDataSourceFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(midiDataSourceFactory, TolerantPlayback.createExtractorsFactory())
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -499,7 +502,7 @@ class PlaybackService : MediaLibraryService() {
     private fun buildServiceNotificationArtwork(track: TrackItem, embeddedCover: ByteArray?): ByteArray? {
         val app = application as OneByOneApplication
         val settings = app.settingsFlow.value
-        val (hue, shellColor) = app.resolveCassetteStyle(track, settings.cassetteShell)
+        val cassetteStyle = app.resolveCassetteStyle(track)
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val palette = OneByOneThemes.resolve(settings.themeName, systemDark)
         val bgArgb = 0xFF000000.toInt() or palette.bgHex
@@ -512,8 +515,7 @@ class PlaybackService : MediaLibraryService() {
                 context = this,
                 track = track,
                 embeddedCover = embeddedCover,
-                hue = hue,
-                shellColor = shellColor,
+                cassetteStyle = cassetteStyle,
                 progress = 0f,
                 bgColorArgb = bgArgb,
                 titleOverride = details?.title,

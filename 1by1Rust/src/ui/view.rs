@@ -82,9 +82,10 @@ pub struct PlayerView {
     cassette: crate::ui::cassette::CassetteWidget,
     /// Live tape-spool + reel overlay (crop of the cassette), rebuilt when progress or angle changes.
     cassette_overlay: Option<std::sync::Arc<gpui::RenderImage>>,
-    cassette_overlay_key: Option<(u32, u32)>,
+    cassette_overlay_key: Option<(u32, u32, u8)>,
     /// Same overlay at the mini shell's resolution, for the small cassette in the now-playing row
     /// (the full-resolution overlay would be minified ~10x there and look pixelated).
+    cassette_overlay_compact: Option<std::sync::Arc<gpui::RenderImage>>,
     cassette_overlay_mini: Option<std::sync::Arc<gpui::RenderImage>>,
     /// The cassette is expanded to fill the window width above the seek slider.
     cassette_expanded: bool,
@@ -274,6 +275,7 @@ impl PlayerView {
             cassette: crate::ui::cassette::CassetteWidget::default(),
             cassette_overlay: None,
             cassette_overlay_key: None,
+            cassette_overlay_compact: None,
             cassette_overlay_mini: None,
             cassette_expanded: false,
             floating_cassette: false,
@@ -1772,82 +1774,6 @@ impl PlayerView {
     // ---------------- settings page ----------------
 
 
-    /// Settings -> Display: "Cassette shell" selector (Random + fixed plastic colours with swatches).
-    fn render_cassette_shell_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::ui::cassette::{CassetteShellColor, SHELL_OPTIONS};
-        let t = self.theme;
-        let current = CassetteShellColor::from_setting(&self.state.cassette_shell);
-        let mut grid = div().flex().flex_col().gap(rems(0.375)).w_full();
-        for (ri, chunk) in SHELL_OPTIONS.chunks(3).enumerate() {
-            let mut row = div().flex().flex_row().gap(rems(0.375)).w_full();
-            for (ci, &opt) in chunk.iter().enumerate() {
-                let i = ri * 3 + ci;
-                let selected = opt == current;
-                let name = opt.name();
-                let swatch = if opt == CassetteShellColor::Random {
-                    // Random: four small colour quarters hinting at the palette.
-                    let q = |c: CassetteShellColor| {
-                        let [r, g, b] = c.swatch_rgb();
-                        div().flex_1().h_full().bg(rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
-                    };
-                    div()
-                        .w(rems(0.875))
-                        .h(rems(0.875))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(t.subtle)
-                        .flex()
-                        .flex_col()
-                        .child(div().flex().flex_row().flex_1().w_full().child(q(CassetteShellColor::Ivory)).child(q(CassetteShellColor::Burgundy)))
-                        .child(div().flex().flex_row().flex_1().w_full().child(q(CassetteShellColor::Forest)).child(q(CassetteShellColor::Cobalt)))
-                        .into_any_element()
-                } else {
-                    let [r, g, b] = opt.swatch_rgb();
-                    div()
-                        .w(rems(0.875))
-                        .h(rems(0.875))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(t.subtle)
-                        .bg(rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
-                        .into_any_element()
-                };
-                row = row.child(
-                    div()
-                        .id(("cassette-shell-option", i))
-                        .flex_1()
-                        .min_w_0()
-                        .h(rems(1.875))
-                        .px(rems(0.375))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(rems(0.375))
-                        .rounded(rems(0.25))
-                        .border_1()
-                        .border_color(if selected { t.accent } else { t.subtle })
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(t.accent.opacity(0.18)))
-                        .when(!selected, |d| d.hover(|h| h.bg(t.hover)))
-                        .child(swatch)
-                        .child(div().flex_1().min_w_0().text_size(rems(0.75)).truncate().child(name))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.state.set_cassette_shell(name);
-                                cx.notify();
-                            }),
-                        ),
-                );
-            }
-            grid = grid.child(row);
-        }
-        grid
-    }
-
     fn set_theme_preference(&mut self, pref: &str) {
         self.state.theme = pref.to_string();
         self.theme = Theme::resolve(pref);
@@ -2032,8 +1958,6 @@ impl PlayerView {
                     .child(theme_row)
                     .child(label("Colour themes").mt(rems(0.25)))
                     .child(theme_grid)
-                    .child(label("Cassette shell").mt(rems(0.5)))
-                    .child(self.render_cassette_shell_selector(cx))
                     .child(label("Display zoom").mt(rems(0.5)))
                     .child(self.render_zoom_row(cx))
                     .child(label("Item height").mt(rems(0.5)))
@@ -2736,6 +2660,7 @@ impl PlayerView {
         platform::update_taskbar_cassette(crate::ui::cassette::TaskbarCassetteSnapshot {
             shell: self.cassette.current_shell(),
             label_hue: self.cassette.current_hue(),
+            tape: self.cassette.current_tape(),
             progress,
             reel_angle_deg: self.cassette.reel_angle(),
             playing: status == PlaybackStatus::Playing,
@@ -3653,8 +3578,6 @@ impl PlayerView {
                     let hue = this.update(cx, |this, _| {
                         this.cassette.set_art(art.clone());
                         platform::set_taskbar_cassette_art(art.clone());
-                        let pref = this.state.cassette_shell.clone();
-                        this.cassette.set_shell_preference(&pref);
                         this.cassette.mark_requested();
                         (this.cassette.current_hue(), this.cassette.current_shell())
                     });
@@ -3674,8 +3597,6 @@ impl PlayerView {
             .detach();
         }
         let path = self.state.now_playing_path().map(|p| p.to_path_buf());
-        let pref = self.state.cassette_shell.clone();
-        self.cassette.set_shell_preference(&pref);
         self.cassette.sync_track(path.as_deref());
         if self.cassette.art.is_some() && self.cassette.needs_rebuild()
             && let Some(art) = self.cassette.art.clone()
@@ -3721,13 +3642,18 @@ impl PlayerView {
             (self.state.position().as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
         };
         let angle = self.cassette.reel_angle();
-        let key = ((progress.clamp(0.0, 1.0) * 2000.0).round() as u32, (angle * 10.0).round() as u32);
+        let tape = self.cassette.current_tape();
+        let key = ((progress.clamp(0.0, 1.0) * 2000.0).round() as u32, (angle * 10.0).round() as u32, tape);
         if self.cassette_overlay_key == Some(key) && self.cassette_overlay.is_some() {
             return;
         }
-        let img = art.overlay_image(progress, angle);
-        let mini = art.overlay_mini_image(progress, angle);
+        let img = art.overlay_image(progress, angle, tape);
+        let compact = art.overlay_compact_image(progress, angle, tape);
+        let mini = art.overlay_mini_image(progress, angle, tape);
         if let Some(old) = self.cassette_overlay.replace(img) {
+            cx.drop_image(old, None);
+        }
+        if let Some(old) = self.cassette_overlay_compact.replace(compact) {
             cx.drop_image(old, None);
         }
         if let Some(old) = self.cassette_overlay_mini.replace(mini) {
@@ -4010,7 +3936,12 @@ impl PlayerView {
         let win_w: f32 = vp.width.into();
         let win_h: f32 = vp.height.into();
         let fitted = cas::floating_cassette_rect(win_w, win_h);
-        let image = self.cassette.current_image();
+        let use_compact = fitted.w <= 360.0;
+        let image = if use_compact {
+            self.cassette.current_compact_image()
+        } else {
+            self.cassette.current_image()
+        };
 
         let label_text = self.state.now_playing_path().and_then(|p| {
             let tags = self.now_tags.as_ref().filter(|tg| tg.path == p);
@@ -4059,7 +3990,12 @@ impl PlayerView {
                         .object_fit(gpui::ObjectFit::Fill),
                 );
             }
-            if let Some(ov) = self.cassette_overlay.clone() {
+            let floating_ov = if use_compact {
+                self.cassette_overlay_compact.clone().or_else(|| self.cassette_overlay.clone())
+            } else {
+                self.cassette_overlay.clone()
+            };
+            if let Some(ov) = floating_ov {
                 cassette_box = cassette_box.child(cassette_overlay_canvas(ov));
             }
             // Cover art thumbnail + 2-line label text on the cream band.

@@ -798,6 +798,8 @@ const THUMBNAIL_ANIM_INTERVAL: std::time::Duration = std::time::Duration::from_m
 struct ThumbnailStaticKey {
     shell: crate::ui::cassette::CassetteShellColor,
     hue_tenths: Option<i32>,
+    tone: Option<u8>,
+    tape: u8,
     cover_id: u64,
     playing: bool,
     has_track: bool,
@@ -811,7 +813,9 @@ impl ThumbnailStaticKey {
     fn from_snapshot(s: &crate::ui::cassette::TaskbarCassetteSnapshot) -> Self {
         Self {
             shell: s.shell,
-            hue_tenths: s.label_hue.map(|h| (h.rem_euclid(360.0) * 10.0).round() as i32),
+            hue_tenths: s.label_hue.map(|l| (l.hue.rem_euclid(360.0) * 10.0).round() as i32),
+            tone: s.label_hue.map(|l| l.tone),
+            tape: s.tape,
             cover_id: s.cover.as_ref().map(|c| c.id).unwrap_or(0),
             playing: s.playing,
             has_track: s.has_track,
@@ -835,8 +839,9 @@ struct TaskbarCassetteState {
 static TASKBAR_CASSETTE: Mutex<TaskbarCassetteState> = Mutex::new(TaskbarCassetteState {
     art: None,
     snapshot: crate::ui::cassette::TaskbarCassetteSnapshot {
-        shell: crate::ui::cassette::CassetteShellColor::Slate,
+        shell: crate::ui::cassette::CassetteShellColor::SLATE,
         label_hue: None,
+        tape: crate::ui::cassette::DEFAULT_TAPE,
         progress: 0.0,
         reel_angle_deg: 0.0,
         playing: false,
@@ -2594,8 +2599,9 @@ mod taskbar_dwm_tests {
         let art = crate::ui::cassette::CassetteArt::decode_embedded().expect("embedded gif");
         let mut cache = crate::ui::cassette::CassetteThumbnailCache::default();
         let snap = crate::ui::cassette::TaskbarCassetteSnapshot {
-            shell: crate::ui::cassette::CassetteShellColor::Amber,
-            label_hue: Some(150.0),
+            shell: crate::ui::cassette::CassetteShellColor::from_index(6),
+            label_hue: Some(crate::ui::cassette::LabelStyle { hue: 150.0, tone: 2 }),
+            tape: 7,
             progress: 0.4,
             reel_angle_deg: 15.0,
             playing: true,

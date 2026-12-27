@@ -279,10 +279,6 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestStoragePermission = { requestStorageAndNotificationPermissions() },
                     onPickSoundFont = { soundFontPickerLauncher.launch(arrayOf("*/*")) },
-                    onSelectCassetteShell = { name ->
-                        updateSettings { copy(cassetteShell = name) }
-                        playerController.refreshNotificationArtwork()
-                    },
                     onSelectNotificationArtwork = { mode ->
                         updateSettings { copy(notificationArtwork = mode) }
                         playerController.refreshNotificationArtwork()

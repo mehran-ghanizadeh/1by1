@@ -5,7 +5,6 @@ import com.onebyone.player.model.NotificationArtworkMode
 import com.onebyone.player.model.ListItemHeight
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.RepeatMode
-import com.onebyone.player.ui.cassette.CassetteShellColor
 
 class SettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences("onebyone_settings", Context.MODE_PRIVATE)
@@ -35,7 +34,7 @@ class SettingsRepository(context: Context) {
             lastSafTreeUri = prefs.getString(KEY_LAST_SAF_URI, "") ?: "",
             soundFontUri = prefs.getString(KEY_SOUNDFONT_URI, "") ?: "",
             soundFontName = prefs.getString(KEY_SOUNDFONT_NAME, "") ?: "",
-            cassetteShell = CassetteShellColor.sanitizeSetting(prefs.getString(KEY_CASSETTE_SHELL, "Random")),
+            cassetteShell = readLegacyCassetteShell(),
             notificationArtwork = NotificationArtworkMode.fromStored(
                 prefs.getString(KEY_NOTIFICATION_ARTWORK, NotificationArtworkMode.CASSETTE.name)
             ),
@@ -65,7 +64,7 @@ class SettingsRepository(context: Context) {
             .putString(KEY_LAST_SAF_URI, settings.lastSafTreeUri)
             .putString(KEY_SOUNDFONT_URI, settings.soundFontUri)
             .putString(KEY_SOUNDFONT_NAME, settings.soundFontName)
-            .putString(KEY_CASSETTE_SHELL, CassetteShellColor.sanitizeSetting(settings.cassetteShell))
+            .putString(KEY_CASSETTE_SHELL, settings.cassetteShell)
             .putString(KEY_NOTIFICATION_ARTWORK, settings.notificationArtwork.name)
             .putBoolean(KEY_LOCKSCREEN_CASSETTE, settings.lockscreenCassette)
             .putBoolean(KEY_HEADSET_AUTO_PLAY, settings.headsetAutoPlay)
@@ -74,6 +73,16 @@ class SettingsRepository(context: Context) {
             // View mode is written separately by saveViewMode (immediately on every switch), so a
             // settings save from a stale snapshot can never overwrite it.
             .apply()
+    }
+
+    /**
+     * Legacy "Cassette shell" preference. The setting was removed (shell colour is always hash-driven),
+     * but the stored value is still read tolerantly: any type / value is accepted and never throws.
+     */
+    private fun readLegacyCassetteShell(): String = try {
+        (prefs.all[KEY_CASSETTE_SHELL] as? String) ?: "Random"
+    } catch (_: Throwable) {
+        "Random"
     }
 
     /** Current view mode: expanded cassette vs normal list, plus the expanded view's orientation lock. */

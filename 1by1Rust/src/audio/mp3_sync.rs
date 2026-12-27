@@ -262,6 +262,7 @@ pub fn find_mp3_fallback_offset(file: &mut File, total_len: u64) -> Option<u64> 
 }
 
 /// True if path has an .mp3 extension (case-insensitive).
+#[allow(dead_code)]
 pub fn is_mp3_path(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
 }
@@ -581,4 +582,30 @@ mod tests {
         let len = f.metadata().unwrap().len();
         println!("sync offset = {:?}", find_mp3_sync_offset(&mut f, len));
     }
+}
+
+/// Synthetic MPEG-1 Layer III frames (silence) for decoder tests.
+#[cfg(test)]
+pub(crate) fn test_mp3_frames(count: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    for _ in 0..count {
+        let mut f = vec![0u8; 960];
+        f[..4].copy_from_slice(&[0xFF, 0xFB, 0xE4, 0x80]);
+        v.extend(f);
+    }
+    v
+}
+
+/// Synthetic empty ID3v2.3 tag of the given body size, for decoder tests.
+#[cfg(test)]
+pub(crate) fn test_id3v2(size: usize) -> Vec<u8> {
+    let mut t = b"ID3\x03\x00\x00".to_vec();
+    t.extend_from_slice(&[
+        ((size >> 21) & 0x7F) as u8,
+        ((size >> 14) & 0x7F) as u8,
+        ((size >> 7) & 0x7F) as u8,
+        (size & 0x7F) as u8,
+    ]);
+    t.extend(std::iter::repeat(0u8).take(size));
+    t
 }

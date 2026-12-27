@@ -560,7 +560,7 @@ class PlayerController(
         durationMs: Long,
     ): ByteArray? = withContext(Dispatchers.Default) {
         val settings = app.settingsFlow.value
-        val (hue, shellColor) = app.resolveCassetteStyle(track, settings.cassetteShell)
+        val cassetteStyle = app.resolveCassetteStyle(track)
         val systemDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val palette = OneByOneThemes.resolve(settings.themeName, systemDark)
         val bgArgb = 0xFF000000.toInt() or palette.bgHex
@@ -574,8 +574,7 @@ class PlayerController(
                 context = context,
                 track = track,
                 embeddedCover = embeddedCover,
-                hue = hue,
-                shellColor = shellColor,
+                cassetteStyle = cassetteStyle,
                 progress = progress,
                 bgColorArgb = bgArgb,
                 titleOverride = details?.title,

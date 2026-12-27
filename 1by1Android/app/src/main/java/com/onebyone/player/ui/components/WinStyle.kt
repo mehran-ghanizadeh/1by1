@@ -54,6 +54,7 @@ object WinIcons {
     val Moon = R.drawable.ic_w_moon
     val Font = R.drawable.ic_w_font
     val Integration = R.drawable.ic_w_integration
+    val Application = R.drawable.ic_w_application
     val ScreenRotation = R.drawable.ic_w_screen_rotation
     val OrientationLock = R.drawable.ic_w_orientation_lock
 }

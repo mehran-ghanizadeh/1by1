@@ -136,37 +136,171 @@ fn build_decoder(
     builder.build()
 }
 
-pub(crate) fn open_decoder(path: &Path) -> Result<rodio::Decoder<super::mp3_sync::OffsetFile>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len == 0 {
-        return Err("file is empty (0 bytes)".into());
+/// A decoded track: Symphonia (via rodio) normally, Windows Media Foundation as the fallback.
+pub(crate) enum TrackSource {
+    Symphonia(rodio::Decoder<super::mp3_sync::OffsetFile>),
+    #[cfg(target_os = "windows")]
+    MediaFoundation(super::mf_decoder::MfSource),
+}
+
+impl TrackSource {
+    /// Which decoder opened the track (for tests / diagnostics).
+    #[cfg(test)]
+    pub(crate) fn backend(&self) -> &'static str {
+        match self {
+            TrackSource::Symphonia(_) => "symphonia",
+            #[cfg(target_os = "windows")]
+            TrackSource::MediaFoundation(_) => "media-foundation",
+        }
     }
-    let hint = path.extension().and_then(|e| e.to_str()).map(|ext| {
+}
+
+impl Iterator for TrackSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        match self {
+            TrackSource::Symphonia(d) => d.next(),
+            #[cfg(target_os = "windows")]
+            TrackSource::MediaFoundation(d) => d.next(),
+        }
+    }
+}
+
+impl Source for TrackSource {
+    fn current_span_len(&self) -> Option<usize> {
+        match self {
+            TrackSource::Symphonia(d) => d.current_span_len(),
+            #[cfg(target_os = "windows")]
+            TrackSource::MediaFoundation(d) => d.current_span_len(),
+        }
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        match self {
+            TrackSource::Symphonia(d) => d.channels(),
+            #[cfg(target_os = "windows")]
+            TrackSource::MediaFoundation(d) => d.channels(),
+        }
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        match self {
+            TrackSource::Symphonia(d) => d.sample_rate(),
+            #[cfg(target_os = "windows")]
+            TrackSource::MediaFoundation(d) => d.sample_rate(),
+        }
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            TrackSource::Symphonia(d) => d.total_duration(),
+            #[cfg(target_os = "windows")]
+            TrackSource::MediaFoundation(d) => d.total_duration(),
+        }
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        match self {
+            TrackSource::Symphonia(d) => d.try_seek(pos),
+            #[cfg(target_os = "windows")]
+            TrackSource::MediaFoundation(d) => d.try_seek(pos),
+        }
+    }
+}
+
+fn extension_hint(path: &Path) -> Option<String> {
+    path.extension().and_then(|e| e.to_str()).map(|ext| {
         let ext = ext.to_lowercase();
         // .fla is FLAC with a short extension; symphonia only knows "flac".
         if ext == "fla" { "flac".to_string() } else { ext }
-    });
+    })
+}
+
+/// Opens a track with Symphonia only (tolerant, extension-independent). Err = Symphonia failed.
+fn open_symphonia(path: &Path, len: u64) -> Result<rodio::Decoder<super::mp3_sync::OffsetFile>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let hint = extension_hint(path);
     let err = match build_decoder(super::mp3_sync::OffsetFile::full(file, len), len, hint.as_deref()) {
         Ok(d) => return Ok(d),
         Err(e) => e,
     };
+    // Extension-independent retry: probe again without the filename-extension hint (pure
+    // magic-byte sniffing). Symphonia 0.5 ignores hints today, but this keeps mismatched
+    // extensions (e.g. an M4A named .mp3) working whatever the prober does.
+    if hint.is_some() {
+        if let Ok(f) = File::open(path) {
+            if let Ok(d) = build_decoder(super::mp3_sync::OffsetFile::full(f, len), len, None) {
+                return Ok(d);
+            }
+        }
+    }
     // VLC-style fallback: MP3s with stray bytes between the ID3v2 tag and the first MPEG frame,
     // and MP3s whose ID3v2 tag Symphonia's own parser rejects (retry from the first MPEG frame
-    // at or right after the end of the tag; tags are read separately with lofty).
-    if super::mp3_sync::is_mp3_path(path) {
-        if let Ok(mut scan) = File::open(path) {
-            if let Some(off) = super::mp3_sync::find_mp3_fallback_offset(&mut scan, len) {
-                drop(scan);
-                if let Ok(f) = File::open(path) {
-                    if let Ok(d) = build_decoder(super::mp3_sync::OffsetFile::slice(f, off, len), len - off, Some("mp3")) {
-                        return Ok(d);
-                    }
+    // at or right after the end of the tag; tags are read separately with lofty). Tried for any
+    // extension, since MP3s are often saved as .mp2, .m4a, .wav, etc.
+    if let Ok(mut scan) = File::open(path) {
+        if let Some(off) = super::mp3_sync::find_mp3_fallback_offset(&mut scan, len) {
+            drop(scan);
+            if let Ok(f) = File::open(path) {
+                if let Ok(d) = build_decoder(super::mp3_sync::OffsetFile::slice(f, off, len), len - off, Some("mp3")) {
+                    return Ok(d);
                 }
             }
         }
     }
+    // Leading junk before a container header (e.g. an MP4/M4A or Ogg that starts with stray
+    // bytes, or a UTF BOM / download garbage): find a known container signature and retry there.
+    if let Some(off) = find_container_signature(path, len) {
+        if let Ok(f) = File::open(path) {
+            if let Ok(d) = build_decoder(super::mp3_sync::OffsetFile::slice(f, off, len), len - off, None) {
+                return Ok(d);
+            }
+        }
+    }
     Err(format!("unsupported or corrupt audio ({err})"))
+}
+
+/// Looks for a container magic a little way into the file (not at byte 0, which the normal
+/// probe already tried): "ftyp" at offset+4 (MP4/M4A), "OggS", "fLaC", "RIFF", "FORM".
+fn find_container_signature(path: &Path, len: u64) -> Option<u64> {
+    use std::io::Read;
+    let mut f = File::open(path).ok()?;
+    let n = len.min(1024 * 1024) as usize;
+    let mut buf = vec![0u8; n];
+    f.read_exact(&mut buf).ok()?;
+    let sigs: [(&[u8], usize); 5] = [(b"ftyp", 4), (b"OggS", 0), (b"fLaC", 0), (b"RIFF", 0), (b"FORM", 0)];
+    let mut best: Option<u64> = None;
+    for (sig, back) in sigs {
+        if buf.len() < sig.len() {
+            continue;
+        }
+        for i in 1..=buf.len() - sig.len() {
+            if &buf[i..i + sig.len()] == sig && i >= back {
+                let start = (i - back) as u64;
+                if start > 0 && best.is_none_or(|b| start < b) {
+                    best = Some(start);
+                }
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn open_decoder(path: &Path) -> Result<TrackSource, String> {
+    let len = std::fs::metadata(path).map(|m| m.len()).map_err(|e| e.to_string())?;
+    if len == 0 {
+        return Err("file is empty (0 bytes)".into());
+    }
+    let sym_err = match open_symphonia(path, len) {
+        Ok(d) => return Ok(TrackSource::Symphonia(d)),
+        Err(e) => e,
+    };
+    #[cfg(target_os = "windows")]
+    {
+        match super::mf_decoder::MfSource::open(path) {
+            Ok(mf) => return Ok(TrackSource::MediaFoundation(mf)),
+            Err(mf_err) => return Err(format!("{sym_err}; {mf_err}")),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    Err(sym_err)
 }
 
 /// Reads a file's duration without an output device.
@@ -277,6 +411,163 @@ impl AudioEngine for RodioEngine {
             // Track position reported by the speed/pitch stage (rodio's own counter
             // measures output time, which differs from track time when speed != 1).
             self.tempo.position()
+        }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use rodio::Source;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("onebyone-br52-{}-{}", std::process::id(), name));
+        p
+    }
+
+    /// 16-bit PCM WAV, stereo 44.1 kHz, a 440 Hz tone.
+    fn wav_bytes(seconds: f32) -> Vec<u8> {
+        let rate = 44_100u32;
+        let frames = (rate as f32 * seconds) as u32;
+        let data_len = frames * 4;
+        let mut v = Vec::new();
+        v.extend(b"RIFF");
+        v.extend((36 + data_len).to_le_bytes());
+        v.extend(b"WAVEfmt ");
+        v.extend(16u32.to_le_bytes());
+        v.extend(1u16.to_le_bytes());
+        v.extend(2u16.to_le_bytes());
+        v.extend(rate.to_le_bytes());
+        v.extend((rate * 4).to_le_bytes());
+        v.extend(4u16.to_le_bytes());
+        v.extend(16u16.to_le_bytes());
+        v.extend(b"data");
+        v.extend(data_len.to_le_bytes());
+        for i in 0..frames {
+            let s = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 12000.0) as i16;
+            v.extend(s.to_le_bytes());
+            v.extend(s.to_le_bytes());
+        }
+        v
+    }
+
+    fn decode_some(src: &mut TrackSource, n: usize) -> (usize, f32) {
+        let head: Vec<f32> = src.by_ref().take(n).collect();
+        let peak = head.iter().fold(0f32, |m, s| m.max(s.abs()));
+        (head.len(), peak)
+    }
+
+    #[test]
+    fn wav_data_named_mp3_still_probes_and_decodes() {
+        let p = temp_path("wav-as.mp3");
+        std::fs::write(&p, wav_bytes(1.0)).unwrap();
+        let mut d = open_decoder(&p).expect("mismatched extension opens");
+        assert_eq!(d.backend(), "symphonia");
+        assert_eq!(d.channels().get(), 2);
+        assert_eq!(d.sample_rate().get(), 44_100);
+        let (n, peak) = decode_some(&mut d, 44_100);
+        assert!(n > 40_000, "decoded {n} samples");
+        assert!(peak > 0.2, "peak {peak}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn mp3_with_junk_before_frames_opens_under_any_extension() {
+        // Reuse the synthetic MP3 frames from the mp3_sync tests' layout: ID3v2 + stray bytes + frames.
+        let bare = temp_path("plain.mp3");
+        let frames = crate::audio::mp3_sync::test_mp3_frames(60);
+        std::fs::write(&bare, &frames).unwrap();
+        let mut lead = crate::audio::mp3_sync::test_id3v2(64);
+        lead.extend([0xFF, 0xD9, 0x00]); // stray JPEG EOI + NUL between tag and first frame
+        lead.extend(&frames);
+        for name in ["junk.mp3", "junk.m4a", "junk.wav"] {
+            let p = temp_path(name);
+            std::fs::write(&p, &lead).unwrap();
+            let mut d = open_decoder(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (n, _) = decode_some(&mut d, 4_000);
+            assert!(n > 1_000, "{name}: decoded {n}");
+            let _ = std::fs::remove_file(&p);
+        }
+        let _ = std::fs::remove_file(&bare);
+    }
+
+    #[test]
+    fn container_with_leading_garbage_is_found_by_signature() {
+        let mut data = b"\x00\x00garbage-download-prefix".to_vec();
+        data.extend(wav_bytes(0.5));
+        let p = temp_path("prefixed.m4a");
+        std::fs::write(&p, &data).unwrap();
+        let mut d = open_decoder(&p).expect("prefixed WAV opens");
+        let (n, peak) = decode_some(&mut d, 20_000);
+        assert!(n > 10_000 && peak > 0.2, "decoded {n}, peak {peak}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn media_foundation_opens_decodes_and_seeks() {
+        let p = temp_path("mf.wav");
+        std::fs::write(&p, wav_bytes(2.0)).unwrap();
+        let mut mf = super::super::mf_decoder::MfSource::open(&p).expect("MF opens WAV");
+        assert_eq!(mf.channels().get(), 2);
+        assert_eq!(mf.sample_rate().get(), 44_100);
+        let dur = mf.total_duration().expect("MF duration");
+        assert!((dur.as_secs_f32() - 2.0).abs() < 0.1, "duration {dur:?}");
+        let head: Vec<f32> = mf.by_ref().take(44_100).collect();
+        let peak = head.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!(head.len() > 40_000 && peak > 0.2, "decoded {}, peak {peak}", head.len());
+        mf.try_seek(Duration::from_millis(1500)).expect("MF seek");
+        let rest = mf.by_ref().count();
+        let secs = rest as f32 / (44_100.0 * 2.0);
+        assert!((secs - 0.5).abs() < 0.15, "after seek to 1.5 s of 2 s, {secs} s remained");
+        drop(mf);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn unreadable_file_fails_cleanly_through_both_decoders() {
+        let p = temp_path("garbage.m4a");
+        std::fs::write(&p, vec![0x5Au8; 20_000]).unwrap();
+        let err = open_decoder(&p).err().expect("garbage must fail");
+        assert!(err.contains("Media Foundation"), "error mentions fallback: {err}");
+        let _ = std::fs::remove_file(&p);
+        assert!(open_decoder(&temp_path("missing.mp3")).is_err());
+    }
+
+    /// Read-only survey of the user's own WMA/M4A files (skipped when absent).
+    #[test]
+    fn real_wma_and_m4a_files_open_and_decode() {
+        let roots = ["E:\\Music"];
+        let mut files = Vec::new();
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && depth < 4 {
+                    walk(&p, out, depth + 1);
+                } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
+                    if ["wma", "m4a", "aac", "opus"].contains(&ext.to_lowercase().as_str()) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        for r in roots {
+            walk(Path::new(r), &mut files, 0);
+        }
+        for p in files {
+            match open_decoder(&p) {
+                Ok(mut d) => {
+                    let backend = d.backend();
+                    let dur = d.total_duration();
+                    let (n, peak) = decode_some(&mut d, 48_000 * 20);
+                    let seek = d.try_seek(Duration::from_secs(5)).is_ok();
+                    println!("{}: {backend}, decoded {n}, peak {peak:.3}, dur {dur:?}, seek {seek}", p.display());
+                }
+                Err(e) => println!("{}: FAILED {e}", p.display()),
+            }
         }
     }
 }

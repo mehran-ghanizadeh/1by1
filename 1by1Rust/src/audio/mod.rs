@@ -95,3 +95,6 @@ impl AudioEngine for NullEngine {
     }
 }
 pub mod tags;
+
+#[cfg(target_os = "windows")]
+pub(crate) mod mf_decoder;
