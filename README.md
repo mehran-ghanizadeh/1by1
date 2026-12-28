@@ -32,6 +32,8 @@ Prebuilt binaries are on the [GitHub Releases](https://github.com/mehran-ghaniza
 - `1by1.apk` — Android
 - `1by1.vsix` — Visual Studio 2022 / Visual Studio 18
 
+See [CHANGELOG.md](CHANGELOG.md) for the full release history.
+
 ## Build
 
 ### Windows (`1by1Rust`)
