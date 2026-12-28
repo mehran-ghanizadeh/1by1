@@ -10,6 +10,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -54,6 +55,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import com.onebyone.player.LockscreenCassetteActivity
 import com.onebyone.player.model.NotificationArtworkMode
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -80,6 +83,8 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import com.onebyone.player.data.AudioTagReader
 import com.onebyone.player.ui.cassette.CassetteImage
 import com.onebyone.player.ui.cassette.CassetteOrientation
@@ -88,7 +93,10 @@ import com.onebyone.player.ui.cassette.CassetteModel
 import com.onebyone.player.ui.cassette.CassetteMotion
 import com.onebyone.player.ui.cassette.ExpandedCassette
 import com.onebyone.player.ui.cassette.rememberCassetteResources
-import com.onebyone.player.ui.cassette.rememberReelAngle
+import com.onebyone.player.ui.cassette.rememberReelAngleState
+import com.onebyone.player.ui.dancer.DancerCatalog
+import com.onebyone.player.ui.dancer.ExpandedDancer
+import com.onebyone.player.ui.dancer.DancerTrackTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.onebyone.player.R
@@ -137,7 +145,11 @@ object TransportLayout {
 @Composable
 fun MainScreen(
     settings: PlayerSettings,
-    playback: PlaybackUiState,
+    /**
+     * Playback state holder. Passed as [State] (not the value) so the 250 ms position ticks do not
+     * recompose this whole screen; high-frequency fields are read only in narrow child scopes.
+     */
+    playbackState: State<PlaybackUiState>,
     breadcrumbs: List<BreadcrumbSegment>,
     canNavigateUp: Boolean,
     folders: List<FolderItem>,
@@ -172,6 +184,7 @@ fun MainScreen(
     onEqReset: () -> Unit,
     onSpeedChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
+    onSpeedPitchChangeFinished: () -> Unit = {},
     onResetSpeedPitch: () -> Unit,
     onSelectTheme: (String) -> Unit,
     onSelectEnglishFont: (String) -> Unit,
@@ -182,6 +195,7 @@ fun MainScreen(
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
+    onSelectDancer: (String) -> Unit = {},
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -234,10 +248,11 @@ fun MainScreen(
         }
     }
 
+    val currentArtwork by remember(playbackState) { derivedStateOf { playbackState.value.currentArtwork } }
     val totalFolderDurationMs = remember(tracks) { tracks.sumOf { it.durationMs.coerceAtLeast(0L) } }
     val showFastScroller = (folders.size + tracks.size) >= FastScrollerHelpers.MIN_ITEMS_TO_SHOW
-    val nowPlayingArtBitmap = remember(playback.currentArtwork) {
-        playback.currentArtwork?.let { bytes ->
+    val nowPlayingArtBitmap = remember(currentArtwork) {
+        currentArtwork?.let { bytes ->
             try {
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
             } catch (_: Throwable) {
@@ -304,23 +319,47 @@ fun MainScreen(
     }
 
     // ---------------- animated cassette state ----------------
-    val cassetteTrack = playback.currentTrack
-    val cassetteRes = rememberCassetteResources(cassetteTrack)
-    val cassetteStopped = cassetteTrack == null || (!playback.isPlaying && playback.positionMs == 0L)
-    val cassetteMotion = when {
-        playback.isPlaying -> CassetteMotion.Playing
-        cassetteStopped -> CassetteMotion.Stopped
-        else -> CassetteMotion.Paused
+    // Low-frequency playback fields: derived so this screen only recomposes when that field changes,
+    // never on the 250 ms position ticks (which only move positionMs).
+    val isPlaying by remember(playbackState) { derivedStateOf { playbackState.value.isPlaying } }
+    val repeatMode by remember(playbackState) { derivedStateOf { playbackState.value.repeatMode } }
+    val shuffleOn by remember(playbackState) { derivedStateOf { playbackState.value.shuffle } }
+    val volumeLevel by remember(playbackState) { derivedStateOf { playbackState.value.volume } }
+    val mutedState by remember(playbackState) { derivedStateOf { playbackState.value.isMuted } }
+    val durationMsState by remember(playbackState) { derivedStateOf { playbackState.value.durationMs } }
+    val eqEnabledState by remember(playbackState) { derivedStateOf { playbackState.value.eqEnabled } }
+    val eqGainsState by remember(playbackState) { derivedStateOf { playbackState.value.eqGains } }
+    val pitchState by remember(playbackState) { derivedStateOf { playbackState.value.pitch } }
+    val cassetteTrack by remember(playbackState) { derivedStateOf { playbackState.value.currentTrack } }
+    val playbackSpeed by remember(playbackState) { derivedStateOf { playbackState.value.speed } }
+    val cassetteMotion by remember(playbackState) {
+        derivedStateOf {
+            val pb = playbackState.value
+            when {
+                pb.isPlaying -> CassetteMotion.Playing
+                pb.currentTrack == null || pb.positionMs == 0L -> CassetteMotion.Stopped
+                else -> CassetteMotion.Paused
+            }
+        }
     }
-    val reelAngle = rememberReelAngle(cassetteMotion)
+    val cassetteRes = rememberCassetteResources(cassetteTrack)
+    // Reel angle as State: read only inside the cassette Canvas draw lambdas (draw phase).
+    val reelAngleState = rememberReelAngleState(cassetteMotion, playbackSpeed)
     var isSeeking by remember { mutableStateOf(false) }
     var seekPreview by remember { mutableFloatStateOf(0f) }
-    val cassetteProgress = CassetteModel.progress(
-        positionMs = playback.positionMs,
-        durationMs = playback.durationMs,
-        seekPreview = if (isSeeking) seekPreview else null,
-        stopped = cassetteStopped,
-    )
+    val seekingNow by rememberUpdatedState(isSeeking)
+    val seekPreviewNow by rememberUpdatedState(seekPreview)
+    val cassetteProgressProvider: () -> Float = {
+        val pb = playbackState.value
+        CassetteModel.progress(
+            positionMs = pb.positionMs,
+            durationMs = pb.durationMs,
+            seekPreview = if (seekingNow) seekPreviewNow else null,
+            stopped = pb.currentTrack == null || (!pb.isPlaying && pb.positionMs == 0L),
+        )
+    }
+    val reelAngleProvider: () -> Float = { reelAngleState.value }
+    val dancerSelected = DancerCatalog.isDancer(settings.dancerId)
     val cassetteContext = LocalContext.current
     val orientationActivity = remember(cassetteContext) { cassetteContext.findHostActivity() }
     // Expanded cassette: follow the device orientation (or keep the locked one); normal view: manifest default.
@@ -500,7 +539,7 @@ fun MainScreen(
                         val rowHeight = ListItemHeight.rowHeightDp(settings.listItemHeightPct).dp
                         LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                             if (canNavigateUp) {
-                                item(key = "parent-up") {
+                                item(key = "parent-up", contentType = "parent-up") {
                                     BrowserRow(
                                         icon = WinIcons.Up,
                                         iconTint = palette.fg.copy(alpha = 0.7f),
@@ -516,7 +555,7 @@ fun MainScreen(
                                     )
                                 }
                             }
-                            items(folders, key = { "folder:" + it.id }) { folder ->
+                            items(folders, key = { "folder:" + it.id }, contentType = { "folder" }) { folder ->
                                 BrowserRow(
                                     icon = if (folder.isStorageVolume) WinIcons.Drive else WinIcons.Folder,
                                     iconTint = palette.accent,
@@ -531,8 +570,13 @@ fun MainScreen(
                                     rowHeight = rowHeight,
                                 )
                             }
-                            itemsIndexed(tracks, key = { _, t -> "track:" + t.id }) { index, track ->
-                                val isActive = playback.currentTrack?.id == track.id
+                            itemsIndexed(tracks, key = { _, t -> "track:" + t.id }, contentType = { _, _ -> "track" }) { index, track ->
+                                val isActive = cassetteTrack?.id == track.id
+                                val durationLabel = remember(track.durationMs) {
+                                    if (track.durationMs > 0L) Formatters.formatDuration(track.durationMs) else ""
+                                }
+                                val rowClick = remember(index, onTrackClick) { { onTrackClick(index) } }
+                                val rowLongClick = remember(track) { { contextTrack = track } }
                                 BrowserRow(
                                     icon = WinIcons.Audio,
                                     iconTint = if (isActive) palette.accent else palette.fg.copy(alpha = 0.55f),
@@ -540,10 +584,10 @@ fun MainScreen(
                                     nameColor = if (isActive) palette.accent else palette.fg,
                                     nameBold = isActive,
                                     selected = isActive,
-                                    duration = if (track.durationMs > 0L) Formatters.formatDuration(track.durationMs) else "",
+                                    duration = durationLabel,
                                     endPadding = endPad,
-                                    onClick = { onTrackClick(index) },
-                                    onLongClick = { contextTrack = track },
+                                    onClick = rowClick,
+                                    onLongClick = rowLongClick,
                                     rowHeight = rowHeight,
                                 )
                             }
@@ -576,13 +620,36 @@ fun MainScreen(
                             .fillMaxWidth()
                             .weight(1f)
                             .padding(if (isLandscape) 2.dp else 6.dp)
-                            .flatClickable { cassetteExpanded = false },
+                            // Leaving the expanded cassette / dancer animation needs a double tap; a single tap does nothing.
+                            .pointerInput(Unit) {
+                                detectTapGestures(onDoubleTap = { cassetteExpanded = false })
+                            },
                     ) {
-                        if (res != null) {
+                        if (DancerCatalog.isDancer(settings.dancerId)) {
+                            // Dancer layout: title on top, dancer (bottom aligned, feet just above the
+                            // bottom edge) filling the rest; the seek slider follows directly below this
+                            // stage and the transport buttons sit underneath the slider.
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                val dancerTags = cassetteTags?.takeIf { t -> cassetteTrack?.let { t.uri == it.uri || t.displayName == it.displayName } == true }
+                                DancerTrackTitle(
+                                    title = dancerTags?.title?.takeIf { it.isNotBlank() } ?: cassetteTrack?.displayName ?: "Ready",
+                                    subtitle = dancerTags?.artist?.takeIf { it.isNotBlank() } ?: cassetteTrack?.artist.orEmpty(),
+                                )
+                                ExpandedDancer(
+                                    dancerId = settings.dancerId,
+                                    motion = cassetteMotion,
+                                    playbackSpeed = playbackSpeed,
+                                    showShadow = !settings.amoledCassetteBg,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                )
+                            }
+                        } else if (res != null) {
                             ExpandedCassette(
                                 res = res,
-                                progress = cassetteProgress,
-                                angleDeg = reelAngle,
+                                progress = cassetteProgressProvider,
+                                angleDeg = reelAngleProvider,
                                 label = label,
                                 showShadow = !settings.amoledCassetteBg,
                                 modifier = Modifier.fillMaxSize(),
@@ -613,7 +680,7 @@ fun MainScreen(
                 // ---------------- now playing + seek + responsive transport ----------------
                 BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                     val compactTransport = TransportLayout.shouldMoveShuffleRepeat(maxWidth.value)
-                    val repeatOn = playback.repeatMode != RepeatMode.OFF
+                    val repeatOn = repeatMode != RepeatMode.OFF
                     val miniCassetteWidth = 40.dp * CassetteModel.ASPECT
 
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -622,7 +689,7 @@ fun MainScreen(
                                 .fillMaxWidth()
                                 .padding(start = 3.dp, top = if (cassetteExpanded && isLandscape) 2.dp else 8.dp),
                         ) {
-                            val activeTrack = playback.currentTrack
+                            val activeTrack = cassetteTrack
                             val artistAlbum = activeTrack?.let { t ->
                                 val a = t.artist.trim()
                                 val al = t.album.trim()
@@ -686,11 +753,11 @@ fun MainScreen(
                                             onToggleShuffle,
                                             side = 32.dp,
                                             iconSize = 16.dp,
-                                            tint = if (playback.shuffle) palette.accent else palette.fg,
-                                            underline = playback.shuffle,
+                                            tint = if (shuffleOn) palette.accent else palette.fg,
+                                            underline = shuffleOn,
                                         )
                                         WinIconButton(
-                                            if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                            if (repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
                                             "Repeat",
                                             onCycleRepeat,
                                             side = 32.dp,
@@ -703,8 +770,8 @@ fun MainScreen(
                                     if (res != null) {
                                         CassetteImage(
                                             res = res,
-                                            progress = cassetteProgress,
-                                            angleDeg = reelAngle,
+                                            progress = cassetteProgressProvider,
+                                            angleDeg = reelAngleProvider,
                                             modifier = Modifier
                                                 .size(width = miniCassetteWidth, height = 40.dp)
                                                 .flatClickable {
@@ -719,14 +786,15 @@ fun MainScreen(
                             } else if (compactTransport) {
                                 // Expanded cassette view on narrow screens: keep Shuffle & Repeat visible
                                 // in the exact same horizontal slot above the seek slider.
-                                Row(
+                                // Dancer animations: skipped here; Shuffle & Repeat move below the transport buttons.
+                                if (!dancerSelected) Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Spacer(Modifier.weight(1f))
                                     WinIconButton(
-                                        if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                        if (repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
                                         "Repeat",
                                         onCycleRepeat,
                                         side = 32.dp,
@@ -740,46 +808,31 @@ fun MainScreen(
                                         onToggleShuffle,
                                         side = 32.dp,
                                         iconSize = 16.dp,
-                                        tint = if (playback.shuffle) palette.accent else palette.fg,
-                                        underline = playback.shuffle,
+                                        tint = if (shuffleOn) palette.accent else palette.fg,
+                                        underline = shuffleOn,
                                     )
 
                                 }
                             }
 
-                            val durationF = playback.durationMs.coerceAtLeast(1L).toFloat()
-                            val sliderPos = if (isSeeking) seekPreview else (playback.positionMs.toFloat() / durationF).coerceIn(0f, 1f)
-                            val shownMs = if (isSeeking) (seekPreview * durationF).toLong() else playback.positionMs
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(top = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                OneByOneSlider(
-                                    value = sliderPos,
-                                    onValueChange = { frac ->
-                                        isSeeking = true
-                                        seekPreview = frac
-                                    },
-                                    onValueChangeFinished = {
-                                        if (isSeeking) {
-                                            isSeeking = false
-                                            onSeekTo((seekPreview * durationF).toLong())
-                                        }
-                                    },
-                                    activeColor = palette.accent,
-                                    inactiveColor = palette.subtle,
-                                    thumbColor = palette.accent,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(
-                                    text = Formatters.formatDuration(shownMs) + " / " + Formatters.formatDuration(playback.durationMs),
-                                    color = palette.fg.copy(alpha = 0.8f),
-                                    fontSize = 12.5.sp,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(start = 8.dp),
-                                )
-                            }
+                            // Seek slider reads positionMs in its own narrow scope, so the 250 ms
+                            // position ticks recompose only this row (not the track list / settings).
+                            PlaybackSeekRow(
+                                playbackState = playbackState,
+                                isSeeking = isSeeking,
+                                seekPreview = seekPreview,
+                                onSeekPreview = { frac ->
+                                    isSeeking = true
+                                    seekPreview = frac
+                                },
+                                onSeekFinished = {
+                                    if (isSeeking) {
+                                        isSeeking = false
+                                        val durationF = playbackState.value.durationMs.coerceAtLeast(1L).toFloat()
+                                        onSeekTo((seekPreview * durationF).toLong())
+                                    }
+                                },
+                            )
                         }
 
                         // ---------------- transport + volume ----------------
@@ -793,8 +846,8 @@ fun MainScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 WinIconButton(WinIcons.Prev, "Previous", onPrevious, side = 34.dp, iconSize = 16.dp)
                                 WinIconButton(
-                                    if (playback.isPlaying) WinIcons.Pause else WinIcons.Play,
-                                    if (playback.isPlaying) "Pause" else "Play",
+                                    if (isPlaying) WinIcons.Pause else WinIcons.Play,
+                                    if (isPlaying) "Pause" else "Play",
                                     onTogglePlayPause,
                                     side = 34.dp,
                                     iconSize = 16.dp,
@@ -803,7 +856,7 @@ fun MainScreen(
                                 WinIconButton(WinIcons.Stop, "Stop", onStop, side = 34.dp, iconSize = 16.dp)
                                 if (!compactTransport) {
                                     WinIconButton(
-                                        if (playback.repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                        if (repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
                                         "Repeat",
                                         onCycleRepeat,
                                         side = 34.dp,
@@ -817,8 +870,8 @@ fun MainScreen(
                                         onToggleShuffle,
                                         side = 34.dp,
                                         iconSize = 16.dp,
-                                        tint = if (playback.shuffle) palette.accent else palette.fg,
-                                        underline = playback.shuffle,
+                                        tint = if (shuffleOn) palette.accent else palette.fg,
+                                        underline = shuffleOn,
                                     )
                                 }
                             }
@@ -834,7 +887,7 @@ fun MainScreen(
                                     side = 34.dp,
                                     iconSize = 17.dp,
                                 )
-                                val muted = playback.isMuted || playback.volume <= 0.001f
+                                val muted = mutedState || volumeLevel <= 0.001f
                                 WinIconButton(
                                     if (muted) WinIcons.VolumeMute else WinIcons.Volume,
                                     "Mute",
@@ -843,12 +896,41 @@ fun MainScreen(
                                     iconSize = 18.dp,
                                 )
                                 OneByOneSlider(
-                                    value = if (playback.isMuted) 0f else playback.volume,
+                                    value = if (mutedState) 0f else volumeLevel,
                                     onValueChange = onVolumeChange,
                                     activeColor = palette.accent,
                                     inactiveColor = palette.subtle,
                                     thumbColor = palette.accent,
                                     modifier = Modifier.widthIn(min = 68.dp, max = 104.dp).weight(1f, fill = false),
+                                )
+                            }
+                        }
+
+                        // Dancer animations on narrow screens: Shuffle & Repeat move BELOW the transport
+                        // buttons, so the order stays dancer feet -> seek slider -> transport buttons.
+                        if (cassetteExpanded && dancerSelected && compactTransport) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                            ) {
+                                WinIconButton(
+                                    if (repeatMode == RepeatMode.ONE) WinIcons.RepeatOne else WinIcons.RepeatAll,
+                                    "Repeat",
+                                    onCycleRepeat,
+                                    side = 32.dp,
+                                    iconSize = 16.dp,
+                                    tint = if (repeatOn) palette.accent else palette.fg,
+                                    underline = repeatOn,
+                                )
+                                WinIconButton(
+                                    WinIcons.Shuffle,
+                                    "Shuffle",
+                                    onToggleShuffle,
+                                    side = 32.dp,
+                                    iconSize = 16.dp,
+                                    tint = if (shuffleOn) palette.accent else palette.fg,
+                                    underline = shuffleOn,
                                 )
                             }
                         }
@@ -874,12 +956,12 @@ fun MainScreen(
                         val countLabel = if (tracks.size == 1) "1 track" else tracks.size.toString() + " tracks"
                         if (totalFolderDurationMs > 0L) countLabel + " · " + Formatters.formatDuration(totalFolderDurationMs) else countLabel
                     }
-                    val active = playback.currentTrack
+                    val active = cassetteTrack
                     val rightStatus = if (active != null) {
                         Formatters.formatTrackTechInfo(
                             extension = active.extension,
                             bitrateKbps = active.bitrateKbps,
-                            durationMs = playback.durationMs.takeIf { it > 0L } ?: active.durationMs,
+                            durationMs = durationMsState.takeIf { it > 0L } ?: active.durationMs,
                         )
                     } else {
                         ""
@@ -904,16 +986,17 @@ fun MainScreen(
         // ---------------- overlays ----------------
         if (showEqSheet && !showSettingsSheet) {
             EqualizerSheet(
-                eqEnabled = playback.eqEnabled,
-                eqGains = playback.eqGains,
-                speed = playback.speed,
-                pitch = playback.pitch,
+                eqEnabled = eqEnabledState,
+                eqGains = eqGainsState,
+                speed = playbackSpeed,
+                pitch = pitchState,
                 onToggleEq = onToggleEq,
                 onBandChange = onEqBandChange,
                 onSelectPreset = onEqPresetSelect,
                 onResetEq = onEqReset,
                 onSpeedChange = onSpeedChange,
                 onPitchChange = onPitchChange,
+                onSpeedPitchChangeFinished = onSpeedPitchChangeFinished,
                 onResetSpeedPitch = onResetSpeedPitch,
                 onDismiss = { showEqSheet = false },
                 bottomInset = 118.dp,
@@ -933,6 +1016,7 @@ fun MainScreen(
                 onRequestStoragePermission = onRequestStoragePermission,
                 onPickSoundFont = onPickSoundFont,
                 onResetSoundFont = onResetSoundFont,
+                onSelectDancer = onSelectDancer,
                 onSelectNotificationArtwork = onSelectNotificationArtwork,
                 onToggleLockscreenCassette = onToggleLockscreenCassette,
                 onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
@@ -1187,3 +1271,41 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
 
 
 
+
+
+/** Track seek slider + elapsed / total time. Reads the live position only inside this row. */
+@Composable
+private fun PlaybackSeekRow(
+    playbackState: State<PlaybackUiState>,
+    isSeeking: Boolean,
+    seekPreview: Float,
+    onSeekPreview: (Float) -> Unit,
+    onSeekFinished: () -> Unit,
+) {
+    val palette = LocalOneByOnePalette.current
+    val pb = playbackState.value
+    val durationF = pb.durationMs.coerceAtLeast(1L).toFloat()
+    val sliderPos = if (isSeeking) seekPreview else (pb.positionMs.toFloat() / durationF).coerceIn(0f, 1f)
+    val shownMs = if (isSeeking) (seekPreview * durationF).toLong() else pb.positionMs
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        OneByOneSlider(
+            value = sliderPos,
+            onValueChange = onSeekPreview,
+            onValueChangeFinished = onSeekFinished,
+            activeColor = palette.accent,
+            inactiveColor = palette.subtle,
+            thumbColor = palette.accent,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = Formatters.formatDuration(shownMs) + " / " + Formatters.formatDuration(pb.durationMs),
+            color = palette.fg.copy(alpha = 0.8f),
+            fontSize = 12.5.sp,
+            maxLines = 1,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+    }
+}

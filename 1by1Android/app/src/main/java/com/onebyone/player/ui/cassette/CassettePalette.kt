@@ -160,4 +160,7 @@ object CassettePalette {
 data class CassetteStyle(val hash: ULong? = null) {
     val shellIndex: Int get() = hash?.let { CassettePalette.shellIndex(it) } ?: CassettePalette.DEFAULT_SHELL_INDEX
     val tapeIndex: Int get() = hash?.let { CassettePalette.tapeIndex(it) } ?: CassettePalette.DEFAULT_TAPE_INDEX
+
+    /** Body model picked from independent high bits of the same content hash (null = CLASSIC). */
+    val shellStyle: CassetteShellStyle get() = CassetteShellStyle.fromHash(hash)
 }

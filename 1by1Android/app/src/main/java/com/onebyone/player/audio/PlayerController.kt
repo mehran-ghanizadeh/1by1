@@ -289,13 +289,31 @@ class PlayerController(
     }
 
     fun setSpeedAndPitch(speed: Float, pitch: Float) {
+        previewSpeedAndPitch(speed, pitch)
+        commitSpeedAndPitch()
+    }
+
+    /**
+     * Live update while a Speed / Pitch slider is being dragged: only the UI state changes, so the
+     * thumb and readout follow the finger. The player is not touched here: every
+     * setPlaybackParameters() makes Media3's audio sink drain its pipeline and flush the Sonic
+     * processors, so doing it on every drag tick makes the sound stutter. Nothing is written to
+     * SharedPreferences either. Both happen once in [commitSpeedAndPitch] when the drag ends.
+     */
+    fun previewSpeedAndPitch(speed: Float, pitch: Float) {
         val safeSpeed = speed.coerceIn(0.5f, 2.0f)
         val safePitch = pitch.coerceIn(0.5f, 2.0f)
         _state.update { it.copy(speed = safeSpeed, pitch = safePitch) }
+    }
+
+    /** Drag finished (or tap released): apply the current Speed / Pitch to the player once and persist it. */
+    fun commitSpeedAndPitch() {
+        val current = _state.value
+        val params = PlaybackParameters(current.speed, current.pitch)
         withController { mc ->
-            mc.setPlaybackParameters(PlaybackParameters(safeSpeed, safePitch))
+            if (mc.playbackParameters != params) mc.setPlaybackParameters(params)
         }
-        onSettingsChanged { copy(speed = safeSpeed, pitch = safePitch) }
+        onSettingsChanged { copy(speed = current.speed, pitch = current.pitch) }
     }
 
     fun updateTrackMetadataInQueue(updated: TrackItem) {

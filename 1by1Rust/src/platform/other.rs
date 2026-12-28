@@ -36,6 +36,7 @@ pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
 pub fn enter_floating_cassette(_aspect_ratio: f64, _default_logical_w: i32, _min_logical_w: i32, _max_logical_w: i32) {}
 
 pub fn exit_floating_cassette() {}
+pub fn set_floating_aspect_ratio(_aspect_ratio: f64) {}
 
 pub fn has_floating_exit_request() -> bool { false }
 pub fn take_floating_exit_request() -> bool { false }
@@ -49,6 +50,12 @@ pub fn is_taskbar_thumbnail_active() -> bool { false }
 pub fn current_window_rect() -> Option<super::SavedWindowRect> { None }
 
 pub fn restore_normal_window_rect(_rect: super::SavedWindowRect) {}
+
+pub fn reparent_into_container(_parent_hwnd: isize) -> bool { false }
+
+pub fn resize_embedded_window(_width: i32, _height: i32) {}
+
+pub fn focus_embedded_window() {}
 
 pub fn restore_floating_cassette(
     _aspect_ratio: f64,

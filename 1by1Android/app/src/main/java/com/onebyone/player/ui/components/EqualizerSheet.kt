@@ -60,6 +60,7 @@ fun EqualizerSheet(
     onResetEq: () -> Unit,
     onSpeedChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
+    onSpeedPitchChangeFinished: () -> Unit = {},
     onResetSpeedPitch: () -> Unit,
     onDismiss: () -> Unit,
     bottomInset: Dp = 100.dp,
@@ -236,6 +237,7 @@ fun EqualizerSheet(
                         range = 0.5f..2.0f,
                         readout = String.format(Locale.US, "%.2fx", speed),
                         onChange = onSpeedChange,
+                        onChangeFinished = onSpeedPitchChangeFinished,
                     )
                     Spacer(Modifier.height(6.dp))
                     EqHorizontalRow(
@@ -244,6 +246,7 @@ fun EqualizerSheet(
                         range = 0.5f..2.0f,
                         readout = String.format(Locale.US, "%.2fx", pitch),
                         onChange = onPitchChange,
+                        onChangeFinished = onSpeedPitchChangeFinished,
                     )
                 }
             }
@@ -307,6 +310,7 @@ private fun EqHorizontalRow(
     range: ClosedFloatingPointRange<Float>,
     readout: String,
     onChange: (Float) -> Unit,
+    onChangeFinished: () -> Unit = {},
 ) {
     val palette = LocalOneByOnePalette.current
     Row(
@@ -318,6 +322,7 @@ private fun EqHorizontalRow(
         OneByOneSlider(
             value = value,
             onValueChange = onChange,
+            onValueChangeFinished = onChangeFinished,
             valueRange = range,
             activeColor = palette.accent,
             inactiveColor = palette.subtle,

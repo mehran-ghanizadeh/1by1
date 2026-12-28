@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ImageManifest xmlns="http://schemas.microsoft.com/VisualStudio/ImageManifestSchema/2014">
+  <Symbols>
+    <Guid Name="OneByOneAssets" Value="{1fd17c05-10bd-4312-9b71-37719467582d}" />
+    <ID Name="IconPlayer" Value="1" />
+  </Symbols>
+  <Images>
+    <Image Guid="$(OneByOneAssets)" ID="$(IconPlayer)">
+      <Source Uri="/OneByOne.Vsix;component/Resources/onebyone-16.png"><Size Value="16" /></Source>
+      <Source Uri="/OneByOne.Vsix;component/Resources/onebyone-20.png"><Size Value="20" /></Source>
+      <Source Uri="/OneByOne.Vsix;component/Resources/onebyone-24.png"><Size Value="24" /></Source>
+      <Source Uri="/OneByOne.Vsix;component/Resources/onebyone-32.png"><Size Value="32" /></Source>
+      <Source Uri="/OneByOne.Vsix;component/Resources/onebyone-48.png"><Size Value="48" /></Source>
+    </Image>
+  </Images>
+</ImageManifest>

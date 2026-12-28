@@ -15,8 +15,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -76,8 +79,18 @@ fun rememberCassetteResources(track: com.onebyone.player.model.TrackItem?): Cass
  * Returns the current angle in degrees (clockwise).
  */
 @Composable
-fun rememberReelAngle(motion: CassetteMotion): Float {
+fun rememberReelAngle(motion: CassetteMotion, playbackSpeed: Float = 1.0f): Float =
+    rememberReelAngleState(motion, playbackSpeed).value
+
+/**
+ * Same reel clock as [rememberReelAngle], but returned as a [State] so callers can read it in the
+ * draw phase only (inside a Canvas / drawBehind lambda). Reading it in composition would recompose
+ * the whole screen on every animation frame while playing, which made list and settings scrolling lag.
+ */
+@Composable
+fun rememberReelAngleState(motion: CassetteMotion, playbackSpeed: Float = 1.0f): State<Float> {
     var elapsedMs by remember { mutableDoubleStateOf(0.0) }
+    val currentSpeed by rememberUpdatedState(playbackSpeed.coerceIn(0.5f, 2.0f).toDouble())
     LaunchedEffect(motion) {
         when (motion) {
             CassetteMotion.Stopped -> elapsedMs = 0.0
@@ -86,14 +99,14 @@ fun rememberReelAngle(motion: CassetteMotion): Float {
                 var last = -1L
                 while (true) {
                     withFrameNanos { now ->
-                        if (last >= 0L) elapsedMs += (now - last) / 1_000_000.0
+                        if (last >= 0L) elapsedMs += ((now - last) / 1_000_000.0) * currentSpeed
                         last = now
                     }
                 }
             }
         }
     }
-    return CassetteModel.reelAngleDeg(elapsedMs)
+    return remember { derivedStateOf { CassetteModel.reelAngleDeg(elapsedMs) } }
 }
 
 /**
@@ -135,6 +148,23 @@ fun CassetteImage(
 }
 
 /**
+ * Mini cassette variant that reads the live tape [progress] and reel [angleDeg] from lambdas in the
+ * draw phase, so per-frame reel rotation and position ticks only redraw this small canvas instead of
+ * recomposing the surrounding screen (track list, settings).
+ */
+@Composable
+fun CassetteImage(
+    res: CassetteStyle,
+    progress: () -> Float,
+    angleDeg: () -> Float,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        drawCassette(res, progress(), angleDeg())
+    }
+}
+
+/**
  * Full-width expanded cassette with the playing track's title / filename (and cover art, if any)
  * written on the cream label.
  */
@@ -147,20 +177,37 @@ fun ExpandedCassette(
     modifier: Modifier = Modifier,
     showShadow: Boolean = true,
 ) {
+    ExpandedCassette(res, { progress }, { angleDeg }, label, modifier, showShadow)
+}
+
+/**
+ * Expanded cassette that reads tape [progress] and reel [angleDeg] from lambdas inside the Canvas
+ * draw lambda, so animation frames and position ticks only redraw the cassette canvas.
+ */
+@Composable
+fun ExpandedCassette(
+    res: CassetteStyle,
+    progress: () -> Float,
+    angleDeg: () -> Float,
+    label: CassetteLabel?,
+    modifier: Modifier = Modifier,
+    showShadow: Boolean = true,
+) {
     BoxWithConstraints(modifier = modifier.clipToBounds()) {
         val density = LocalDensity.current
         val availW = with(density) { maxWidth.toPx() }
         val availH = with(density) { maxHeight.toPx() }
         val fitted = CassetteModel.fittedCassetteRect(availW, availH)
         Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCassette(res, progress, angleDeg, shadow = showShadow)
+            drawCassette(res, progress(), angleDeg(), shadow = showShadow)
         }
         if (label != null && fitted.w > 0f) {
-            val ink = Color(0xFF1E1B2E)
+            val inkRgb = CassetteShellVariants.labelInkRgb(res)
+            val ink = Color(255, inkRgb[0], inkRgb[1], inkRgb[2])
             val cover = label.cover
             val hasCover = cover != null
             if (cover != null) {
-                val cr = CassetteModel.labelCoverRect(fitted)
+                val cr = CassetteModel.labelCoverRect(fitted, res.shellStyle)
                 val radiusPx = CassetteModel.labelCoverRadiusPx(fitted.h)
                 val shape = RoundedCornerShape(with(density) { radiusPx.toDp() })
                 Box(
@@ -180,7 +227,7 @@ fun ExpandedCassette(
             }
             listOf(label.line1, label.line2).forEachIndexed { ix, text ->
                 if (text.isBlank()) return@forEachIndexed
-                val r = CassetteModel.labelLineRectFor(fitted, ix, hasCover)
+                val r = CassetteModel.labelLineRectFor(fitted, ix, hasCover, res.shellStyle)
                 val fontPx = CassetteModel.labelFontPx(fitted.h, ix)
                 Box(
                     modifier = Modifier
@@ -203,4 +250,5 @@ fun ExpandedCassette(
         }
     }
 }
+
 

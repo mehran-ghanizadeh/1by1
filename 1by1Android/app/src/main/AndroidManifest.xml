@@ -240,7 +240,8 @@
             android:showOnLockScreen="true"
             android:turnScreenOn="false"
             android:excludeFromRecents="true"
-            android:launchMode="singleTop"
+            android:launchMode="singleInstance"
+            android:taskAffinity="${applicationId}.lockscreen"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|layoutDirection"
             android:theme="@style/Theme.OneByOnePlayer" />
 

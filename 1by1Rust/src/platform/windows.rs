@@ -60,6 +60,98 @@ unsafe extern "system" {
     fn ReleaseCapture() -> i32;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn GetDoubleClickTime() -> u32;
+    fn SetFocus(hwnd: Hwnd) -> Hwnd;
+}
+
+static EMBEDDED_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Reparents 1by1's GPUI top-level HWND into a Visual Studio Win32 container HWND as a borderless WS_CHILD.
+pub fn reparent_into_container(parent_hwnd: isize) -> bool {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongPtrW, MoveWindow, SetParent, SetWindowLongPtrW, SetWindowPos,
+        GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WS_BORDER,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
+        WS_EX_CLIENTEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME, WS_VISIBLE,
+    };
+
+    if parent_hwnd == 0 {
+        return false;
+    }
+    let raw = main_window();
+    if raw.is_null() {
+        return false;
+    }
+    let hwnd = HWND(raw);
+    let parent = HWND(parent_hwnd as *mut _);
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let strip = WS_POPUP.0
+            | WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_BORDER.0
+            | WS_DLGFRAME.0;
+        let new_style = (style & !strip)
+            | WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_CLIPCHILDREN.0
+            | WS_CLIPSIBLINGS.0;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let strip_ex = WS_EX_APPWINDOW.0 | WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !strip_ex) as isize);
+
+        let _ = SetParent(hwnd, Some(parent));
+
+        let mut rc = RECT::default();
+        if GetClientRect(parent, &mut rc).is_ok() {
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = MoveWindow(hwnd, 0, 0, w, h, true);
+        }
+    }
+    EMBEDDED_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    true
+}
+
+/// Resizes the embedded child HWND to the given physical pixel dimensions.
+pub fn resize_embedded_window(width: i32, height: i32) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::UI::WindowsAndMessaging::MoveWindow;
+    let raw = EMBEDDED_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    unsafe {
+        let _ = MoveWindow(hwnd, 0, 0, width.max(1), height.max(1), true);
+    }
+}
+
+/// Moves Win32 keyboard focus to the embedded child HWND.
+pub fn focus_embedded_window() {
+    use std::sync::atomic::Ordering;
+    let raw = EMBEDDED_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetFocus(raw as Hwnd);
+    }
 }
 
 #[link(name = "kernel32")]
@@ -840,8 +932,10 @@ static TASKBAR_CASSETTE: Mutex<TaskbarCassetteState> = Mutex::new(TaskbarCassett
     art: None,
     snapshot: crate::ui::cassette::TaskbarCassetteSnapshot {
         shell: crate::ui::cassette::CassetteShellColor::SLATE,
+        model: crate::ui::cassette::CassetteModel::Classic,
         label_hue: None,
         tape: crate::ui::cassette::DEFAULT_TAPE,
+        hub: 0,
         progress: 0.0,
         reel_angle_deg: 0.0,
         playing: false,
@@ -1663,17 +1757,27 @@ fn clamp_rect_to_work_area(mut r: RECT, work: RECT) -> RECT {
     r
 }
 
+/// Width (mx) and height (my) of the invisible resize rim along each window edge, in pixels.
+/// Landscape cassette windows: the soft-shadow margin around the cassette silhouette plus a thin
+/// inner rim. Portrait dancer windows (1:2): only a thin fixed rim, because the shadow-margin
+/// proportion of the tall window would otherwise cover the seek slider and transport buttons.
+pub fn floating_resize_margins(win_w: i32, win_h: i32, dpi_scale: f64) -> (i32, i32) {
+    let rim_in = (5.0 * dpi_scale).clamp(4.0, 8.0);
+    if win_h > win_w {
+        let rim = ((8.0 * dpi_scale).round() as i32).max(6);
+        return (rim, rim);
+    }
+    let pad_x = (win_w as f64) * (56.0 / 1090.0);
+    let pad_y = (win_h as f64) * (56.0 / 748.0);
+    (((pad_x + rim_in).round() as i32), ((pad_y + rim_in).round() as i32))
+}
 /// Hit-tests window-relative coordinates against a thin invisible resize rim along the outer
 /// edge of the cassette silhouette, keeping almost the entire cassette body as HTCLIENT (draggable).
 fn floating_hit_test(rx: i32, ry: i32, win_w: i32, win_h: i32, dpi_scale: f64) -> isize {
     if win_w <= 0 || win_h <= 0 {
         return HTCLIENT;
     }
-    let pad_x = (win_w as f64) * (56.0 / 1090.0);
-    let pad_y = (win_h as f64) * (56.0 / 748.0);
-    let rim_in = (5.0 * dpi_scale).clamp(4.0, 8.0);
-    let mx = (pad_x + rim_in).round() as i32;
-    let my = (pad_y + rim_in).round() as i32;
+    let (mx, my) = floating_resize_margins(win_w, win_h, dpi_scale);
     let left = rx < mx;
     let right = rx >= win_w - mx;
     let top = ry < my;
@@ -1699,15 +1803,28 @@ fn compute_move_position(start: RECT, dx: i32, dy: i32) -> (i32, i32) {
 /// Returns true when a client-pixel point in the floating cassette window falls on an interactive
 /// control (the track seek slider or the 6-button transport bar) and must pass through to GPUI
 /// instead of starting a Win32 window drag.
+#[cfg(test)]
+pub fn floating_controls_receive_clicks(cx: i32, cy: i32, client_w: i32, client_h: i32) -> bool {
+    floating_point_is_interactive(cx, cy, client_w, client_h)
+}
 fn floating_point_is_interactive(cx: i32, cy: i32, client_w: i32, client_h: i32) -> bool {
     if client_w <= 0 || client_h <= 0 {
         return false;
     }
+    let x = cx as f32;
+    let y = cy as f32;
+    // Portrait dancer window: its seek slider and transport bar sit near the bottom of the
+    // window, not on the cassette body, so use the dancer layout rects (window coordinates).
+    if client_h > client_w {
+        let l = crate::ui::dancer::floating_dancer_layout(client_w as f32, client_h as f32);
+        let in_win = |r: crate::ui::cassette::Rect, pad: f32| {
+            x >= r.x - pad && x <= r.x + r.w + pad && y >= r.y - pad && y <= r.y + r.h + pad
+        };
+        return in_win(l.seek, 4.0) || in_win(l.transport, 2.0);
+    }
     let fitted = crate::ui::cassette::floating_cassette_rect(client_w as f32, client_h as f32);
     let seek = crate::ui::cassette::floating_seek_rect(fitted);
     let transport = crate::ui::cassette::floating_transport_rect(fitted);
-    let x = cx as f32;
-    let y = cy as f32;
     let in_rect = |r: crate::ui::cassette::Rect, pad: f32| {
         let rx = fitted.x + r.x;
         let ry = fitted.y + r.y;
@@ -2332,6 +2449,48 @@ pub fn restore_normal_window_rect(saved: super::SavedWindowRect) {
     }
 }
 
+/// Changes the aspect ratio of the floating window while it is open (e.g. switching between the
+/// landscape cassette and a portrait dancer), keeping the current width and top-left corner and
+/// clamping the result to the monitor work area.
+pub fn set_floating_aspect_ratio(aspect_ratio: f64) {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    if !FLOATING_MODE.load(Ordering::Acquire) || aspect_ratio <= 0.0 {
+        return;
+    }
+    let raw = main_window();
+    if raw.is_null() {
+        return;
+    }
+    let hwnd = HWND(raw);
+    {
+        let Ok(mut st) = FLOATING_STATE.lock() else { return };
+        if (st.aspect_ratio - aspect_ratio).abs() < 1e-6 {
+            return;
+        }
+        st.aspect_ratio = aspect_ratio;
+    }
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    let scale = window_dpi_scale(hwnd);
+    let (min_lw, max_lw) = {
+        let Ok(st) = FLOATING_STATE.lock() else { return };
+        (st.min_logical_w, st.max_logical_w)
+    };
+    let min_w = ((min_lw as f64) * scale).round() as i32;
+    let max_w = ((max_lw as f64) * scale).round() as i32;
+    let target = compute_floating_entry_rect(r, aspect_ratio, min_w, max_w, monitor_work_area(hwnd));
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            target.left,
+            target.top,
+            target.right - target.left,
+            target.bottom - target.top,
+            SWP_NOACTIVATE,
+        );
+    }
+}
 /// Launches directly into the frameless floating cassette window at a saved floating rectangle
 /// (clamped to the nearest connected monitor), while remembering the saved normal window rect so
 /// exiting floating mode restores cleanly.
@@ -2600,8 +2759,10 @@ mod taskbar_dwm_tests {
         let mut cache = crate::ui::cassette::CassetteThumbnailCache::default();
         let snap = crate::ui::cassette::TaskbarCassetteSnapshot {
             shell: crate::ui::cassette::CassetteShellColor::from_index(6),
+            model: crate::ui::cassette::CassetteModel::Classic,
             label_hue: Some(crate::ui::cassette::LabelStyle { hue: 150.0, tone: 2 }),
             tape: 7,
+            hub: 0,
             progress: 0.4,
             reel_angle_deg: 15.0,
             playing: true,

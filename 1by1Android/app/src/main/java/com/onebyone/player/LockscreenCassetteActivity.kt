@@ -67,6 +67,9 @@ import com.onebyone.player.ui.cassette.CassetteOrientation
 import com.onebyone.player.ui.cassette.ExpandedCassette
 import com.onebyone.player.ui.cassette.rememberCassetteResources
 import com.onebyone.player.ui.cassette.rememberReelAngle
+import com.onebyone.player.ui.dancer.DancerCatalog
+import com.onebyone.player.ui.dancer.ExpandedDancer
+import com.onebyone.player.ui.dancer.DancerTrackTitle
 import com.onebyone.player.ui.components.OneByOneSlider
 import com.onebyone.player.ui.components.WinIcon
 import com.onebyone.player.ui.components.WinIconButton
@@ -79,11 +82,16 @@ import com.onebyone.player.ui.theme.OneByOneTheme
 import com.onebyone.player.ui.theme.OneByOneThemes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 
 /**
  * Full-screen animated cassette view displayed over the Android lockscreen while playing.
  * Automatically dismisses as soon as the user unlocks the phone (ACTION_USER_PRESENT) or
  * taps the close button / Back gesture.
+ *
+ * Exactly one instance can ever exist: the manifest declares singleInstance with its own
+ * taskAffinity, and every launch goes through [launch], which reuses a live instance instead of
+ * stacking a new one. Closing always uses finishAndRemoveTask() so nothing lingers in the back stack.
  */
 class LockscreenCassetteActivity : ComponentActivity() {
 
@@ -93,13 +101,20 @@ class LockscreenCassetteActivity : ComponentActivity() {
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_USER_PRESENT) {
-                finish()
+                dismissLockscreen()
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Defensive: if another live instance somehow exists, never keep a second one.
+        val previous = liveInstance?.get()
+        if (previous != null && previous !== this && !previous.isFinishing && !previous.isDestroyed) {
+            finish()
+            return
+        }
+        liveInstance = WeakReference(this)
         enableEdgeToEdge()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -112,7 +127,7 @@ class LockscreenCassetteActivity : ComponentActivity() {
 
         val app = application as OneByOneApplication
         if (!app.settingsFlow.value.lockscreenCassette) {
-            finish()
+            dismissLockscreen()
             return
         }
 
@@ -135,7 +150,7 @@ class LockscreenCassetteActivity : ComponentActivity() {
             val systemDark = isSystemInDarkTheme()
 
             LaunchedEffect(settings.lockscreenCassette) {
-                if (!settings.lockscreenCassette) finish()
+                if (!settings.lockscreenCassette) dismissLockscreen()
             }
 
             val basePalette = remember(settings.themeName, systemDark) {
@@ -181,14 +196,32 @@ class LockscreenCassetteActivity : ComponentActivity() {
                         onSeekTo = { playerController.seekTo(it) },
                         onCycleRepeat = { playerController.cycleRepeatMode() },
                         onToggleShuffle = { playerController.toggleShuffle() },
-                        onDismiss = { finish() },
+                        onDismiss = { dismissLockscreen() },
                     )
                 }
             }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // singleInstance: a repeated launch is delivered here; keep the existing instance.
+        setIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumedInstance = this
+    }
+
+    override fun onPause() {
+        if (resumedInstance === this) resumedInstance = null
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        if (resumedInstance === this) resumedInstance = null
+        if (liveInstance?.get() === this) liveInstance = null
         if (unlockReceiverRegistered) {
             unlockReceiverRegistered = false
             runCatching { unregisterReceiver(unlockReceiver) }
@@ -199,7 +232,49 @@ class LockscreenCassetteActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    /** Closes this lockscreen cassette and removes its (separate) task, so nothing stays stacked. */
+    private fun dismissLockscreen() {
+        if (!isFinishing) finishAndRemoveTask()
+    }
+
     companion object {
+        @Volatile
+        private var liveInstance: WeakReference<LockscreenCassetteActivity>? = null
+
+        @Volatile
+        private var resumedInstance: LockscreenCassetteActivity? = null
+
+        /** Flags that always route to the single existing lockscreen task / instance. */
+        const val LAUNCH_FLAGS: Int =
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+
+        fun launchIntent(context: Context): Intent =
+            Intent(context, LockscreenCassetteActivity::class.java).apply { addFlags(LAUNCH_FLAGS) }
+
+        /** True while a lockscreen cassette instance exists and is not finishing. */
+        fun isInstanceAlive(): Boolean {
+            val a = liveInstance?.get() ?: return false
+            return !a.isFinishing && !a.isDestroyed
+        }
+
+        /** True while the lockscreen cassette is the resumed (visible) activity. */
+        fun isInstanceResumed(): Boolean {
+            val a = resumedInstance ?: return false
+            return !a.isFinishing && !a.isDestroyed
+        }
+
+        /**
+         * Shows the lockscreen cassette. If it is already visible nothing happens; if a live instance
+         * exists but is not resumed it is brought to the front through onNewIntent. Combined with
+         * launchMode=singleInstance this guarantees at most one instance.
+         */
+        fun launch(context: Context) {
+            if (isInstanceResumed()) return
+            context.startActivity(launchIntent(context))
+        }
         fun amoledOverridePalette(base: OneByOnePalette): OneByOnePalette = OneByOnePalette(
             bgHex = 0x000000,
             fgHex = 0xECEBF2,
@@ -249,7 +324,7 @@ private fun LockscreenCassetteContent(
         else -> CassetteMotion.Stopped
     }
     val cassetteRes = rememberCassetteResources(currentTrack)
-    val reelAngle = rememberReelAngle(cassetteMotion)
+    val reelAngle = rememberReelAngle(cassetteMotion, playback.speed)
     val progress = CassetteModel.progress(
         positionMs = playback.positionMs,
         durationMs = playback.durationMs,
@@ -302,7 +377,27 @@ private fun LockscreenCassetteContent(
                 .weight(1f)
                 .padding(if (isLandscape) 2.dp else 6.dp),
         ) {
-            if (cassetteRes != null) {
+            if (DancerCatalog.isDancer(settings.dancerId)) {
+                // Dancer layout: title on top, bottom-aligned dancer with a soft contact shadow under
+                // its feet; the seek slider follows directly below this stage and the transport
+                // buttons sit underneath the slider.
+                Column(modifier = Modifier.fillMaxSize()) {
+                    val dancerTags = trackTags?.takeIf { t -> currentTrack?.let { t.uri == it.uri || t.displayName == it.displayName } == true }
+                    DancerTrackTitle(
+                        title = dancerTags?.title?.takeIf { it.isNotBlank() } ?: currentTrack?.displayName ?: "Ready",
+                        subtitle = dancerTags?.artist?.takeIf { it.isNotBlank() } ?: currentTrack?.artist.orEmpty(),
+                    )
+                    ExpandedDancer(
+                        dancerId = settings.dancerId,
+                        motion = cassetteMotion,
+                        playbackSpeed = playback.speed,
+                        showShadow = !settings.amoledCassetteBg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+            } else if (cassetteRes != null) {
                 ExpandedCassette(
                     res = cassetteRes,
                     progress = progress,
@@ -356,7 +451,8 @@ private fun LockscreenCassetteContent(
 
         // Compact seek slider + transport controls
         val displayPosMs = seekPreviewFraction?.let { (it * playback.durationMs).toLong() } ?: playback.positionMs
-        if (isLandscape) {
+        // Dancers always stack: seek slider directly under the feet, transport buttons underneath it.
+        if (isLandscape && !DancerCatalog.isDancer(settings.dancerId)) {
             // Extra-compact single-band footer in landscape so the cassette gets maximum height & width.
             Row(
                 modifier = Modifier
@@ -496,3 +592,4 @@ private fun LockscreenCassetteContent(
         }
     }
 }
+

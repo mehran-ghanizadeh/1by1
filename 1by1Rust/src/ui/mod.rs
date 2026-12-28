@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod cassette;
+pub mod dancer;
 pub mod fonts;
 pub mod theme;
 pub mod view;

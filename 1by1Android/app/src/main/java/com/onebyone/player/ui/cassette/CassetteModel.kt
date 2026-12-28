@@ -58,9 +58,10 @@ object CassetteModel {
         val pc = if (p.isNaN()) 0f else p.coerceIn(0f, 1f)
         val mn2 = SPOOL_R_MIN * SPOOL_R_MIN
         val mx2 = SPOOL_R_MAX * SPOOL_R_MAX
-        // Reversed direction: the left roll starts small and grows as the track plays.
-        val left = sqrt(mn2 + pc * (mx2 - mn2))
-        val right = sqrt(mn2 + (1f - pc) * (mx2 - mn2))
+        // At the start (p = 0) the left supply reel is full and the right take-up reel is small;
+        // as the track plays the tape unwinds from the left onto the right (same as Windows).
+        val left = sqrt(mn2 + (1f - pc) * (mx2 - mn2))
+        val right = sqrt(mn2 + pc * (mx2 - mn2))
         return left to right
     }
 
@@ -87,6 +88,49 @@ object CassetteModel {
         val sx = cassette.w / SRC_W
         val sy = cassette.h / SRC_H
         return CRect(cassette.x + x0 * sx, cassette.y + top * sy, (x1 - x0) * sx, (bottomEdge - top) * sy)
+    }
+
+    /** Vertical shift (source px) of the label overlay for models whose label strip is at the bottom. */
+    const val BOTTOM_LABEL_DY = 404f
+    /** Side of the cover thumbnail when it sits on the bottom label strip. */
+    const val BOTTOM_LABEL_COVER_SIDE = 76f
+
+    /**
+     * v1.0.15: both label text lines are drawn slightly lower so they sit comfortably inside the label
+     * band with balanced padding (source px).
+     */
+    const val LABEL_TEXT_DY = 6f
+    /** Extra downward shift of the text on METAL_SUNBURST's bottom strip (centres the two lines in it). */
+    const val BOTTOM_LABEL_TEXT_DY = 6f
+
+    private fun shiftDown(cassette: CRect, r: CRect, style: CassetteShellStyle): CRect {
+        val sy = cassette.h / SRC_H
+        val dy = if (style.labelAtBottom) BOTTOM_LABEL_DY + BOTTOM_LABEL_TEXT_DY else LABEL_TEXT_DY
+        return CRect(r.x, r.y + dy * sy, r.w, r.h)
+    }
+
+    fun labelLineRect(cassette: CRect, line: Int, style: CassetteShellStyle): CRect =
+        shiftDown(cassette, labelLineRect(cassette, line), style)
+
+    fun labelCoverRect(cassette: CRect, style: CassetteShellStyle): CRect {
+        val r = labelCoverRect(cassette)
+        if (!style.labelAtBottom) return r
+        val sy = cassette.h / SRC_H
+        val side = BOTTOM_LABEL_COVER_SIDE * cassette.w / SRC_W
+        // Vertically centred on the two shifted text lines.
+        val cy = r.y + (r.h / 2f) + (BOTTOM_LABEL_DY + BOTTOM_LABEL_TEXT_DY) * sy + 2f * sy
+        return CRect(r.x + 6f * cassette.w / SRC_W, cy - side / 2f, side, side * r.h / r.w)
+    }
+
+    fun labelLineRectFor(cassette: CRect, line: Int, hasCover: Boolean, style: CassetteShellStyle): CRect {
+        val r = labelLineRectFor(cassette, line, hasCover)
+        val shifted = shiftDown(cassette, r, style)
+        if (!style.labelAtBottom) return shifted
+        if (!hasCover) return shifted
+        val cover = labelCoverRect(cassette, style)
+        val left = cover.x + cover.w + LABEL_COVER_GAP * cassette.w / SRC_W
+        val right = labelLineRect(cassette, line).let { it.x + it.w }
+        return CRect(left, shifted.y, max(right - left, 0f), shifted.h)
     }
 
     fun labelCoverRect(cassette: CRect): CRect {

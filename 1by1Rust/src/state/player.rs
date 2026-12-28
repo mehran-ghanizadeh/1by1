@@ -28,14 +28,23 @@ where
     S: AsRef<std::ffi::OsStr>,
 {
     let mut open_folder = false;
+    let mut skip_next = false;
     let mut target_path: Option<PathBuf> = None;
     for raw in args {
         let s = raw.as_ref();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if s == std::ffi::OsStr::new("--open-folder") {
             open_folder = true;
             continue;
         }
         if let Some(text) = s.to_str() {
+            if matches!(text, "--embed" | "--bg" | "--fg" | "--accent" | "--font" | "--ipc") {
+                skip_next = true;
+                continue;
+            }
             if text.starts_with("--") {
                 continue;
             }
@@ -125,9 +134,20 @@ pub struct PlayerState {
     pub last_position_ms: u64,
     /// Height of the track/folder list rows, as a percentage of the default (70..=160).
     pub list_item_height_pct: u16,
+    /// Width of the Settings category sidebar, in rem.
+    pub settings_sidebar_width: f32,
+    /// Selected player animation ("cassette" or one of the 9 dancer IDs).
+    pub animation: String,
     /// Active background vocal/instrumental stem separation job, if any.
     pub separation_job: Option<crate::audio::separation::SeparationJob>,
     rng: Rng,
+    /// Fisher-Yates shuffle deck of playlist indices for the current cycle.
+    shuffle_deck: Vec<usize>,
+    shuffle_deck_pos: usize,
+    /// Played shuffle order (playlist indices) and the cursor within it, so Prev walks back.
+    shuffle_hist: Vec<usize>,
+    shuffle_hist_pos: usize,
+    shuffle_playlist_len: usize,
     /// Incremented on every navigation so stale background duration results can be discarded.
     pub nav_generation: u64,
 }
@@ -174,9 +194,16 @@ impl PlayerState {
             last_track: settings.last_track.clone(),
             last_position_ms: settings.last_position_ms,
             list_item_height_pct: super::settings::clamp_list_item_height_pct(settings.list_item_height_pct),
+            settings_sidebar_width: super::settings::clamp_settings_sidebar_width(settings.settings_sidebar_width),
+            animation: crate::ui::dancer::sanitize_animation(&settings.animation).to_string(),
             separation_job: None,
             notice: None,
             rng: Rng::from_time(),
+            shuffle_deck: Vec::new(),
+            shuffle_deck_pos: 0,
+            shuffle_hist: Vec::new(),
+            shuffle_hist_pos: 0,
+            shuffle_playlist_len: 0,
             nav_generation: 0,
         };
         state.apply_volume();
@@ -437,6 +464,21 @@ impl PlayerState {
     }
 
 
+    /// Sets the Settings sidebar width in rem (absolutely clamped) without writing settings.json;
+    /// used while the divider is being dragged. Call persist when the drag ends.
+    pub fn set_settings_sidebar_width_live(&mut self, width_rem: f32) {
+        self.settings_sidebar_width = super::settings::clamp_settings_sidebar_width(width_rem);
+    }
+
+    /// Selects the player animation ("cassette" or a dancer ID) and persists settings.
+    pub fn set_animation(&mut self, id: &str) {
+        let canon = crate::ui::dancer::sanitize_animation(id);
+        if self.animation != canon {
+            self.animation = canon.to_string();
+            self.persist();
+        }
+    }
+
     pub fn stop(&mut self) {
         self.notice = None;
         self.engine.stop();
@@ -457,8 +499,18 @@ impl PlayerState {
             self.stop();
             return;
         };
+        if self.shuffle {
+            match self.shuffle_next(cur, auto) {
+                Some(i) => {
+                    let t = self.playlist[i].clone();
+                    self.play_track(t);
+                }
+                None => self.stop(),
+            }
+            return;
+        }
         let rng = &mut self.rng;
-        match queue::next_index(cur, self.playlist.len(), self.repeat_mode, self.shuffle, auto, &mut |n| rng.below(n)) {
+        match queue::next_index(cur, self.playlist.len(), self.repeat_mode, false, auto, &mut |n| rng.below(n)) {
             Some(i) => {
                 let t = self.playlist[i].clone();
                 self.play_track(t);
@@ -467,6 +519,98 @@ impl PlayerState {
         }
     }
 
+
+    fn fisher_yates(&mut self, deck: &mut [usize]) {
+        if deck.len() < 2 {
+            return;
+        }
+        for i in (1..deck.len()).rev() {
+            let j = self.rng.below(i + 1);
+            deck.swap(i, j);
+        }
+    }
+
+    fn build_shuffle_deck(&mut self, current: usize, previous_tail: &[usize]) {
+        let n = self.playlist.len();
+        let mut deck: Vec<usize> = (0..n).collect();
+        self.fisher_yates(&mut deck);
+        if previous_tail.is_empty() {
+            if let Some(pos) = deck.iter().position(|&i| i == current) {
+                deck.swap(0, pos);
+            }
+            self.shuffle_deck_pos = 0;
+        } else {
+            let k = if n >= 4 { (n / 3).min(2).max(1) } else { 1 };
+            let avoid = previous_tail.len().min(k.max(1));
+            let banned = &previous_tail[previous_tail.len() - avoid..];
+            // Move banned tracks out of the prefix of the new deck.
+            for slot in 0..k.min(n) {
+                if banned.contains(&deck[slot]) {
+                    if let Some(swap_with) = (k.min(n)..n).find(|&j| !banned.contains(&deck[j])) {
+                        deck.swap(slot, swap_with);
+                    }
+                }
+            }
+            if banned.contains(&deck[0]) {
+                if let Some(swap_with) = (1..n).find(|&j| !banned.contains(&deck[j])) {
+                    deck.swap(0, swap_with);
+                }
+            }
+            self.shuffle_deck_pos = 0;
+        }
+        self.shuffle_deck = deck;
+        self.shuffle_playlist_len = n;
+    }
+
+    fn ensure_shuffle_deck(&mut self, current: usize) {
+        let stale = self.shuffle_deck.len() != self.playlist.len()
+            || self.shuffle_playlist_len != self.playlist.len()
+            || self.shuffle_hist.is_empty()
+            || self.shuffle_hist.get(self.shuffle_hist_pos).copied() != Some(current);
+        if stale {
+            self.build_shuffle_deck(current, &[]);
+            self.shuffle_hist = vec![current];
+            self.shuffle_hist_pos = 0;
+        }
+    }
+
+    fn shuffle_next(&mut self, current: usize, auto: bool) -> Option<usize> {
+        let n = self.playlist.len();
+        if n == 0 {
+            return None;
+        }
+        let mode = if self.repeat_mode == RepeatMode::LegacyShuffle { RepeatMode::None } else { self.repeat_mode };
+        if auto && mode == RepeatMode::RepeatOne {
+            return Some(current);
+        }
+        self.ensure_shuffle_deck(current);
+        if self.shuffle_hist_pos + 1 < self.shuffle_hist.len() {
+            self.shuffle_hist_pos += 1;
+            return Some(self.shuffle_hist[self.shuffle_hist_pos]);
+        }
+        if self.shuffle_deck_pos + 1 < self.shuffle_deck.len() {
+            self.shuffle_deck_pos += 1;
+            let i = self.shuffle_deck[self.shuffle_deck_pos];
+            self.shuffle_hist.push(i);
+            self.shuffle_hist_pos = self.shuffle_hist.len() - 1;
+            return Some(i);
+        }
+        // Deck exhausted.
+        if n == 1 {
+            return if mode == RepeatMode::RepeatAll || !auto { Some(0) } else { None };
+        }
+        let wraps = !auto || mode == RepeatMode::RepeatAll;
+        if !wraps {
+            return None;
+        }
+        let tail_len = self.shuffle_deck.len().min(2);
+        let tail = self.shuffle_deck[self.shuffle_deck.len() - tail_len..].to_vec();
+        self.build_shuffle_deck(current, &tail);
+        let i = self.shuffle_deck[0];
+        self.shuffle_hist.push(i);
+        self.shuffle_hist_pos = self.shuffle_hist.len() - 1;
+        Some(i)
+    }
     pub fn prev(&mut self) {
         let Some(np) = self.now_playing.clone() else { return };
         let Some(cur) = self.playlist.iter().position(|e| e.path == np.path) else { return };
@@ -475,7 +619,21 @@ impl PlayerState {
             let _ = self.engine.seek(Duration::ZERO);
             return;
         }
-        if let Some(i) = queue::prev_index(cur, self.playlist.len(), self.repeat_mode, self.shuffle) {
+        if self.shuffle {
+            self.ensure_shuffle_deck(cur);
+            if self.shuffle_hist_pos > 0 {
+                self.shuffle_hist_pos -= 1;
+                let i = self.shuffle_hist[self.shuffle_hist_pos];
+                if i < self.playlist.len() {
+                    let t = self.playlist[i].clone();
+                    self.play_track(t);
+                    return;
+                }
+            }
+            let _ = self.engine.seek(Duration::ZERO);
+            return;
+        }
+        if let Some(i) = queue::prev_index(cur, self.playlist.len(), self.repeat_mode, false) {
             let t = self.playlist[i].clone();
             self.play_track(t);
         } else {
@@ -490,6 +648,8 @@ impl PlayerState {
 
     pub fn toggle_shuffle(&mut self) {
         self.shuffle = !self.shuffle;
+        self.shuffle_deck.clear();
+        self.shuffle_hist.clear();
         self.persist();
     }
 
@@ -663,13 +823,20 @@ impl PlayerState {
     }
 
     /// Right side of the status bar: "MP3 · 320 kbps · 04:12".
-    pub fn current_file_info(&self) -> String {
+    /// Path of the loaded track, for caching per-file status info.
+    pub fn now_playing_file(&self) -> Option<&Path> {
+        self.now_playing.as_ref().map(|np| np.path.as_path())
+    }
+
+    /// Same as current_file_info but with the file size supplied by the caller, so the
+    /// UI can avoid a disk stat on every frame.
+    pub fn current_file_info_with_len(&self, len: Option<u64>) -> String {
         let Some(np) = self.now_playing.as_ref() else { return String::new() };
         let mut parts = vec![extension_lower(&np.path).to_uppercase()];
         let dur = self.duration();
-        if let Ok(meta) = std::fs::metadata(&np.path) {
+        if let Some(len) = len {
             if dur.as_secs_f64() > 0.0 {
-                let kbps = (meta.len() as f64 * 8.0 / dur.as_secs_f64() / 1000.0).round() as u64;
+                let kbps = (len as f64 * 8.0 / dur.as_secs_f64() / 1000.0).round() as u64;
                 parts.push(format!("{kbps} kbps"));
             }
         }
@@ -1088,6 +1255,8 @@ impl PlayerState {
             last_track: self.last_track.clone(),
             last_position_ms: self.last_position_ms,
             list_item_height_pct: self.list_item_height_pct,
+            settings_sidebar_width: self.settings_sidebar_width,
+            animation: self.animation.clone(),
         }
     }
 
@@ -1597,5 +1766,53 @@ mod tests {
         assert!(s.delete_entry(&f.dir.join("a1.mp3")));
         assert_eq!(np_name(&s).as_deref(), Some("a2.mp3"));
         assert_eq!(s.status(), PlaybackStatus::Paused);
+    }
+
+    #[test]
+    fn shuffle_bag_visits_every_track_once_per_cycle() {
+        for n in [10usize, 25] {
+            let f = Fixture::new(&format!("bag-{n}"));
+            for i in 4..=n {
+                std::fs::write(f.dir.join(format!("a{i}.mp3")), b"xx").unwrap();
+            }
+            let shared: Shared = Default::default();
+            let mut s = f.state(shared.clone());
+            s.shuffle = true;
+            s.repeat_mode = RepeatMode::RepeatAll;
+            s.activate(2);
+            for _ in 1..n {
+                s.next();
+            }
+            let played = names(&shared);
+            let first: Vec<_> = played[played.len() - n..].to_vec();
+            let mut uniq = first.clone();
+            uniq.sort();
+            uniq.dedup();
+            assert_eq!(uniq.len(), n, "cycle of {n} had duplicates: {first:?}");
+
+            let k = if n >= 4 { (n / 3).min(2).max(1) } else { 1 };
+            let tail: Vec<_> = first[first.len() - k..].to_vec();
+            for _ in 0..k {
+                s.next();
+            }
+            let after = names(&shared);
+            let prefix: Vec<_> = after[after.len() - k..].to_vec();
+            for t in &prefix {
+                assert!(!tail.contains(t), "new cycle prefix {prefix:?} repeats previous tail {tail:?}");
+            }
+            let mut second_seen = prefix.clone();
+            second_seen.sort();
+            second_seen.dedup();
+            assert_eq!(second_seen.len(), k, "new cycle prefix repeated itself: {prefix:?}");
+
+            // Prev walks back through the played shuffle order, including across the cycle boundary.
+            let history = names(&shared);
+            for step in 1..history.len() {
+                s.prev();
+                let now = names(&shared);
+                let expected = &history[history.len() - 1 - step];
+                assert_eq!(now.last().unwrap(), expected, "Prev step {step} did not follow played shuffle order");
+            }
+        }
     }
 }

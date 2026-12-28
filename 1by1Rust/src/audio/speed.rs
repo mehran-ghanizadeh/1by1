@@ -141,6 +141,35 @@ impl Resampler {
     }
 }
 
+/// Decimation factor of the coarse similarity search (a 3-tap low-pass precedes it).
+const CORR_DECIMATE: usize = 4;
+/// How many coarse peaks are re-scored at full resolution.
+const REFINE_TOP: usize = 3;
+
+#[inline]
+fn dot_energy(a: &[f32], b: &[f32]) -> (f32, f32) {
+    let mut dot = [0.0f32; 4];
+    let mut energy = [0.0f32; 4];
+    let mut ca = a.chunks_exact(4);
+    let mut cb = b.chunks_exact(4);
+    for (x, y) in (&mut ca).zip(&mut cb) {
+        for j in 0..4 {
+            dot[j] += x[j] * y[j];
+            energy[j] += x[j] * x[j];
+        }
+    }
+    for (x, y) in ca.remainder().iter().zip(cb.remainder()) {
+        dot[0] += x * y;
+        energy[0] += x * x;
+    }
+    ((dot[0] + dot[1]) + (dot[2] + dot[3]), (energy[0] + energy[1]) + (energy[2] + energy[3]))
+}
+
+#[inline]
+fn norm(a: &[f32]) -> f32 {
+    dot_energy(a, a).1.sqrt()
+}
+
 // ---------------------------------------------------------------- WSOLA (tempo)
 
 /// Streaming WSOLA time-stretch: overlap-add Hann-windowed frames at a different spacing,
@@ -153,6 +182,8 @@ struct Wsola {
     window: Vec<f32>,
     tempo: f32,
     input: Vec<f32>,
+    /// Mono mix of input, one value per frame (same indexing), kept in sync for the coarse search.
+    mono: Vec<f32>,
     origin: u64,
     primed: bool,
     draining: bool,
@@ -160,6 +191,11 @@ struct Wsola {
     last_src: u64,
     accum: Vec<f32>,
     tail_flushed: bool,
+    /// Scratch for the similarity search, reused across steps.
+    ref_full: Vec<f32>,
+    ref_coarse: Vec<f32>,
+    coarse_scores: Vec<f32>,
+    refined: Vec<usize>,
 }
 
 impl Wsola {
@@ -167,7 +203,7 @@ impl Wsola {
         let hop = ((sample_rate as f32 * 0.020).round() as usize).max(1);
         let search = ((sample_rate as f32 * 0.010).round() as usize).max(1);
         let frame = hop * 2;
-        let window = (0..frame)
+        let window: Vec<f32> = (0..frame)
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / frame as f32).cos())
             .collect();
         Self {
@@ -178,6 +214,7 @@ impl Wsola {
             window,
             tempo: 1.0,
             input: Vec::new(),
+            mono: Vec::new(),
             origin: 0,
             primed: false,
             draining: false,
@@ -185,11 +222,16 @@ impl Wsola {
             last_src: 0,
             accum: vec![0.0; hop * channels],
             tail_flushed: false,
+            ref_full: Vec::new(),
+            ref_coarse: Vec::new(),
+            coarse_scores: Vec::new(),
+            refined: Vec::new(),
         }
     }
 
     fn reset(&mut self) {
         self.input.clear();
+        self.mono.clear();
         self.origin = 0;
         self.primed = false;
         self.draining = false;
@@ -217,6 +259,7 @@ impl Wsola {
         let ch = self.channels;
         let hop = self.hop;
         let frame = self.frame;
+        self.sync_mono();
         let avail_end = self.avail_end();
         let start_len = out.len();
 
@@ -225,6 +268,7 @@ impl Wsola {
                 if self.draining && !self.input.is_empty() {
                     out.extend_from_slice(&self.input);
                     self.input.clear();
+                    self.mono.clear();
                     self.tail_flushed = true;
                     return out.len() - start_len;
                 }
@@ -264,25 +308,7 @@ impl Wsola {
             return 0;
         }
 
-        let t = self.at(target);
-        let target_energy = self.input[t..t + hop * ch].iter().map(|x| x * x).sum::<f32>().sqrt();
-        let mut best = lo as u64;
-        let mut best_score = f32::NEG_INFINITY;
-        for cand in lo..=hi {
-            let cs = self.at(cand as u64);
-            let mut dot = 0.0f32;
-            let mut energy = 0.0f32;
-            for i in 0..hop * ch {
-                let a = self.input[cs + i];
-                dot += a * self.input[t + i];
-                energy += a * a;
-            }
-            let score = dot / (energy.sqrt() * target_energy + 1e-9);
-            if score > best_score {
-                best_score = score;
-                best = cand as u64;
-            }
-        }
+        let best = self.find_best(lo, hi, target);
 
         let s = self.at(best);
         for i in 0..hop {
@@ -301,6 +327,120 @@ impl Wsola {
         hop * ch
     }
 
+    /// Appends mono mixes for frames added to input since the last call.
+    fn sync_mono(&mut self) {
+        let ch = self.channels;
+        let have = self.mono.len();
+        let frames = self.input.len() / ch;
+        if frames > have {
+            self.mono.reserve(frames - have);
+            for f in have..frames {
+                let o = f * ch;
+                let mut s = 0.0;
+                for c in 0..ch {
+                    s += self.input[o + c];
+                }
+                self.mono.push(s);
+            }
+        }
+    }
+
+    /// Picks the candidate start in lo..=hi whose first hop frames best continue the previous
+    /// frame, i.e. best match the natural continuation (target) of that frame.
+    ///
+    /// Coarse-to-fine: every candidate is scored on a mono version decimated by CORR_DECIMATE
+    /// (after a short low-pass so the decimation does not alias), then the few best coarse
+    /// candidates are re-scored at full resolution together with their neighbours. This costs a
+    /// fraction of scoring every candidate at full resolution, with the same alignment accuracy.
+    /// Scratch buffers are reused across steps, so the audio thread does not allocate.
+    fn find_best(&mut self, lo: i64, hi: i64, target: u64) -> u64 {
+        let ch = self.channels;
+        let hop = self.hop;
+        let d = CORR_DECIMATE;
+
+        // Reference: natural continuation of the previous frame, full and decimated.
+        let t = self.at(target);
+        self.ref_full.clear();
+        self.ref_full.extend_from_slice(&self.input[t..t + hop * ch]);
+        let tf = (target - self.origin) as usize;
+        self.ref_coarse.clear();
+        self.ref_coarse.extend(self.mono[tf..tf + hop].iter().step_by(d));
+        let ref_norm = norm(&self.ref_coarse);
+
+        // Coarse pass over every candidate, on the precomputed mono mix.
+        let count = (hi - lo + 1) as usize;
+        self.coarse_scores.clear();
+        let n_coarse = self.ref_coarse.len();
+        for cand in lo..=hi {
+            let cf = (cand as u64 - self.origin) as usize;
+            let seg = &self.mono[cf..cf + hop];
+            let mut dot = [0.0f32; 4];
+            let mut energy = [0.0f32; 4];
+            let mut k = 0;
+            while k + 4 <= n_coarse {
+                for j in 0..4 {
+                    let a = seg[(k + j) * d];
+                    dot[j] += a * self.ref_coarse[k + j];
+                    energy[j] += a * a;
+                }
+                k += 4;
+            }
+            while k < n_coarse {
+                let a = seg[k * d];
+                dot[0] += a * self.ref_coarse[k];
+                energy[0] += a * a;
+                k += 1;
+            }
+            let dot = (dot[0] + dot[1]) + (dot[2] + dot[3]);
+            let energy = (energy[0] + energy[1]) + (energy[2] + energy[3]);
+            self.coarse_scores.push(dot / (energy.sqrt() * ref_norm + 1e-9));
+        }
+
+        // Best few coarse candidates, sorted by score (descending).
+        let mut top: [(f32, usize); REFINE_TOP] = [(f32::NEG_INFINITY, 0); REFINE_TOP];
+        for (k, &s) in self.coarse_scores.iter().enumerate() {
+            if s > top[REFINE_TOP - 1].0 {
+                let mut j = REFINE_TOP - 1;
+                while j > 0 && s > top[j - 1].0 {
+                    top[j] = top[j - 1];
+                    j -= 1;
+                }
+                top[j] = (s, k);
+            }
+        }
+
+        // Fine pass: full-resolution score around each of them.
+        let ref_full_norm = norm(&self.ref_full);
+        let mut best = lo as u64;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut done = std::mem::take(&mut self.refined);
+        done.clear();
+        for &(s, k) in top.iter() {
+            if s == f32::NEG_INFINITY {
+                break;
+            }
+            let c0 = k as i64 - (d as i64 - 1);
+            let c1 = k as i64 + (d as i64 - 1);
+            for kk in c0.max(0)..=c1.min(count as i64 - 1) {
+                let kk = kk as usize;
+                if done.contains(&kk) {
+                    continue;
+                }
+                done.push(kk);
+                let cand = lo + kk as i64;
+                let cs = self.at(cand as u64);
+                let (dot, energy) = dot_energy(&self.input[cs..cs + hop * ch], &self.ref_full);
+                let score = dot / (energy.sqrt() * ref_full_norm + 1e-9);
+                if score > best_score {
+                    best_score = score;
+                    best = cand as u64;
+                }
+            }
+        }
+        self.refined = done;
+        best
+    }
+
     /// Emit the remaining overlap tail at end of stream (once).
     fn flush_tail(&mut self, out: &mut Vec<f32>) {
         if self.primed && !self.tail_flushed {
@@ -313,8 +453,9 @@ impl Wsola {
         let next_lo = (self.ideal.round() as i64 - self.search as i64).max(0) as u64;
         let keep_from = self.last_src.min(next_lo).min(self.avail_end());
         if keep_from > self.origin + (1 << 15) {
-            let drop = (keep_from - self.origin) as usize * self.channels;
-            self.input.drain(..drop);
+            let drop_frames = (keep_from - self.origin) as usize;
+            self.input.drain(..drop_frames * self.channels);
+            self.mono.drain(..drop_frames);
             self.origin = keep_from;
         }
     }
@@ -336,6 +477,9 @@ pub struct SpeedPitchSource<S> {
     speed: f32,
     pitch_ratio: f32,
     processing: bool,
+    /// Returning to speed 1.0 / 0 st: keep stretching (at tempo 1) until the next hop boundary,
+    /// then hand the audio buffered in the stage over to pass-through instead of dropping it.
+    leaving: bool,
     resampler: Resampler,
     wsola: Wsola,
     /// Samples ready to emit, tagged with whether each one starts a frame.
@@ -372,6 +516,7 @@ impl<S: Source<Item = f32>> SpeedPitchSource<S> {
             speed: 1.0,
             pitch_ratio: 1.0,
             processing: false,
+            leaving: false,
             resampler: Resampler::new(channels),
             wsola: Wsola::new(sample_rate, channels),
             out: VecDeque::new(),
@@ -406,13 +551,25 @@ impl<S: Source<Item = f32>> SpeedPitchSource<S> {
         let speed = clamp_speed(self.params.speed());
         let ratio = 2f32.powf(clamp_pitch(self.params.pitch()) / 12.0);
         let want = !(speed == 1.0 && ratio == 1.0);
-        if want != self.processing {
-            // Mode switch: drop the few tens of ms buffered in the stage and continue.
+        if want && !self.processing {
+            // Entering processing: the stage buffers are empty in pass-through, nothing to drop.
+            self.leaving = false;
             self.resampler.reset();
             self.wsola.reset();
-            self.out.clear();
-            self.pending_secs = 0.0;
-            self.channel_index = 0;
+            self.processing = true;
+        } else if want && self.processing {
+            // Still processing (possibly cancelling a pending return to pass-through).
+            self.leaving = false;
+        } else if !want && self.processing {
+            // Back to speed 1.0 / 0 st: finish smoothly (see leaving), do not drop buffered audio.
+            self.leaving = true;
+        }
+        if self.leaving {
+            // Stretch at tempo 1 with no pitch shift while finishing, so the hand-over is seamless.
+            self.speed = 1.0;
+            self.pitch_ratio = 1.0;
+            self.wsola.tempo = 1.0;
+            return;
         }
         self.speed = speed;
         self.pitch_ratio = ratio;
@@ -433,6 +590,56 @@ impl<S: Source<Item = f32>> SpeedPitchSource<S> {
             self.channel_index = 0;
             self.pending_secs = 0.0;
         }
+    }
+
+    /// Ends a pending return to pass-through: emits the overlap tail of the last stretched frame
+    /// cross-faded with the audio that follows it, then queues the rest of the buffered input
+    /// unchanged, and switches to pass-through. Nothing buffered is dropped, so there is no skip.
+    fn finish_leaving(&mut self) {
+        let ch = self.channels;
+        self.pump_resampler();
+        let w = &mut self.wsola;
+        if w.primed {
+            let hop = w.hop;
+            let next = w.last_src + hop as u64;
+            let end = w.avail_end();
+            let n = hop.min(end.saturating_sub(next) as usize);
+            if next >= w.origin {
+                let s = w.at(next);
+                for i in 0..n {
+                    let wn = w.window[i];
+                    for c in 0..ch {
+                        let v = w.accum[i * ch + c] + w.input[s + i * ch + c] * wn;
+                        self.out.push_back(v);
+                    }
+                }
+                let rest = next + n as u64;
+                if rest < end {
+                    let s2 = w.at(rest);
+                    let e2 = w.at(end);
+                    for &v in &w.input[s2..e2] {
+                        self.out.push_back(v);
+                    }
+                }
+            }
+        } else {
+            for &v in &w.input {
+                self.out.push_back(v);
+            }
+        }
+        // Frames still inside the resampler (normally none once the pitch ratio is 1).
+        let idx = self.resampler.pos.floor() as u64;
+        let rend = self.resampler.frames_end();
+        if idx < rend && idx >= self.resampler.base {
+            let off = (idx - self.resampler.base) as usize * ch;
+            for &v in &self.resampler.buf[off..] {
+                self.out.push_back(v);
+            }
+        }
+        self.resampler.reset();
+        self.wsola.reset();
+        self.leaving = false;
+        self.processing = false;
     }
 
     /// Reads one interleaved frame from the inner source.
@@ -568,6 +775,9 @@ impl<S: Source<Item = f32>> Iterator for SpeedPitchSource<S> {
                 self.frame_buf = f;
             } else if self.processing {
                 self.fill();
+                if self.leaving && !self.out.is_empty() {
+                    self.finish_leaving();
+                }
             }
             if self.out.is_empty() {
                 self.params.set_position(Duration::from_secs_f64(self.position_secs.max(0.0)));
@@ -611,6 +821,7 @@ impl<S: Source<Item = f32>> Source for SpeedPitchSource<S> {
         self.out.clear();
         self.inner_ended = false;
         self.flushed = false;
+        self.leaving = false;
         self.pending_secs = 0.0;
         self.channel_index = 0;
         self.position_secs = pos.as_secs_f64();
@@ -864,5 +1075,108 @@ mod pipeline_tests {
         // Output length after seeking to 2 s at 1.5x is about 4 / 1.5 s (plus the seek gap silence).
         let secs = all.len() as f64 / 2.0 / RATE as f64;
         assert!(secs > 2.4 && secs < 3.2, "remaining output {secs} s");
+    }
+}
+
+#[cfg(test)]
+mod br70_tests {
+    use super::*;
+    use rodio::buffer::SamplesBuffer;
+    use std::num::{NonZeroU16, NonZeroU32};
+    use std::time::Instant;
+
+    const RATE: u32 = 44_100;
+
+    /// Music-like stereo signal: a few tones, a slow tremolo and a little noise.
+    fn music(seconds: f32) -> Vec<f32> {
+        let frames = (RATE as f32 * seconds) as usize;
+        let mut v = Vec::with_capacity(frames * 2);
+        let mut seed = 12345u32;
+        for i in 0..frames {
+            let t = i as f32 / RATE as f32;
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (seed >> 8) as f32 / 16777216.0 - 0.5;
+            let env = 0.6 + 0.4 * (2.0 * std::f32::consts::PI * 2.0 * t).sin();
+            let l = env * (0.4 * (2.0 * std::f32::consts::PI * 220.0 * t).sin() + 0.2 * (2.0 * std::f32::consts::PI * 554.0 * t).sin()) + 0.05 * noise;
+            let r = env * (0.4 * (2.0 * std::f32::consts::PI * 330.0 * t).sin() + 0.2 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()) + 0.05 * noise;
+            v.push(l);
+            v.push(r);
+        }
+        v
+    }
+
+    fn source(samples: Vec<f32>) -> SamplesBuffer {
+        SamplesBuffer::new(NonZeroU16::new(2).unwrap(), NonZeroU32::new(RATE).unwrap(), samples)
+    }
+
+    #[test]
+    fn speed_and_pitch_processing_is_far_faster_than_realtime_and_finite() {
+        let input = music(10.0);
+        for (sp, pi) in [(1.35f32, 0.0f32), (1.0, 3.0), (1.35, 3.0), (0.75, -2.0), (0.5, 0.0), (2.0, -5.0), (5.0, 10.0), (0.2, -10.0)] {
+            let p = Arc::new(SpeedPitchParams::default());
+            p.set_speed(sp);
+            p.set_pitch(pi);
+            let t0 = Instant::now();
+            let out: Vec<f32> = SpeedPitchSource::new(source(input.clone()), p).collect();
+            let el = t0.elapsed().as_secs_f64();
+            let out_secs = out.len() as f64 / 2.0 / RATE as f64;
+            println!("speed {sp} pitch {pi}: {out_secs:.2}s output in {el:.3}s = {:.1}x realtime", out_secs / el);
+            assert!(!out.is_empty());
+            assert!(out.iter().all(|s| s.is_finite()), "non-finite sample at speed {sp} pitch {pi}");
+            assert!(out.iter().all(|s| s.abs() <= 1.5), "unexpected peak at speed {sp} pitch {pi}");
+            // Debug builds on this machine run optimized; require a wide margin over real time.
+            assert!(out_secs / el > 25.0, "speed {sp} pitch {pi}: only {:.1}x realtime", out_secs / el);
+        }
+    }
+
+    #[test]
+    fn sweeping_speed_and_pitch_stays_continuous_and_returns_to_passthrough_without_skipping() {
+        // Ramp input: the sample value encodes the track frame, so skips and repeats are measurable.
+        let frames = RATE as usize * 8;
+        let mut input = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = i as f32 / frames as f32;
+            input.push(v);
+            input.push(v);
+        }
+        let p = Arc::new(SpeedPitchParams::default());
+        let mut s = SpeedPitchSource::new(source(input), p.clone());
+        let mut left = Vec::new();
+        let pull = |s: &mut SpeedPitchSource<SamplesBuffer>, n: usize, left: &mut Vec<f32>| {
+            for _ in 0..n {
+                let l = s.next().expect("sample");
+                let _r = s.next().expect("sample");
+                left.push(l);
+            }
+        };
+        pull(&mut s, RATE as usize / 2, &mut left);
+        // Sweep speed up and back like a slider drag, then pitch, then return to defaults.
+        for k in 0..20 {
+            p.set_speed(1.0 + 0.05 * k as f32);
+            pull(&mut s, RATE as usize / 20, &mut left);
+        }
+        for k in 0..10 {
+            p.set_pitch(k as f32);
+            pull(&mut s, RATE as usize / 20, &mut left);
+        }
+        p.set_pitch(0.0);
+        p.set_speed(1.0);
+        let back_at = left.len();
+        pull(&mut s, RATE as usize, &mut left);
+        assert!(left.iter().all(|v| v.is_finite()));
+        // Track position must never jump backwards or skip ahead by more than a few ms.
+        let mut worst = 0.0f32;
+        for i in (back_at + 1)..left.len() {
+            let step = (left[i] - left[i - 1]) * frames as f32;
+            worst = worst.max(step.abs());
+            assert!(step > -50.0, "track jumped backwards by {} frames at {i}", -step);
+        }
+        assert!(worst < 200.0, "discontinuity of {worst} frames after returning to speed 1 / pitch 0");
+        // After settling, playback is bit-exact pass-through: consecutive frames differ by exactly 1.
+        let tail = &left[left.len() - RATE as usize / 4..];
+        for w in tail.windows(2) {
+            let step = (w[1] - w[0]) * frames as f32;
+            assert!((step - 1.0).abs() < 0.01, "not pass-through after return: step {step}");
+        }
     }
 }

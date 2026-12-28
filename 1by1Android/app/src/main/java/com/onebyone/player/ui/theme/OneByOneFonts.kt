@@ -3,7 +3,7 @@ package com.onebyone.player.ui.theme
 import android.content.Context
 import android.graphics.Typeface
 import androidx.annotation.FontRes
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.Font
@@ -259,7 +259,7 @@ object OneByOneFonts {
 }
 
 /** Font chosen in Settings -> Font -> English font. */
-val LocalEnglishFontFamily = staticCompositionLocalOf<FontFamily> { FontFamily.SansSerif }
+val LocalEnglishFontFamily = compositionLocalOf<FontFamily> { FontFamily.SansSerif }
 
 /** Font chosen in Settings -> Font -> Persian / Arabic font. */
-val LocalPersianFontFamily = staticCompositionLocalOf<FontFamily> { FontFamily.SansSerif }
+val LocalPersianFontFamily = compositionLocalOf<FontFamily> { FontFamily.SansSerif }

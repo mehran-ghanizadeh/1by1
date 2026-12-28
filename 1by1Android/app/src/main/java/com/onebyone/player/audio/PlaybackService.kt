@@ -65,11 +65,7 @@ class PlaybackService : MediaLibraryService() {
             val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             if (action == Intent.ACTION_SCREEN_ON && km?.isKeyguardLocked != true) return
             runCatching {
-                startActivity(
-                    Intent(this@PlaybackService, LockscreenCassetteActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    }
-                )
+                LockscreenCassetteActivity.launch(this@PlaybackService)
             }
         }
     }
@@ -174,7 +170,7 @@ class PlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        mediaLibrarySession = MediaLibrarySession.Builder(this, player, libraryCallback)
+        mediaLibrarySession = MediaLibrarySession.Builder(this, ShuffleBagPlayer(player), libraryCallback)
             .setSessionActivity(sessionActivityIntent)
             .build()
 

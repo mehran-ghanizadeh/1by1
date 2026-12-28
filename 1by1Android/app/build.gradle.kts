@@ -12,8 +12,8 @@ android {
         applicationId = "com.onebyone.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.0.9"
+        versionCode = 27
+        versionName = "1.0.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -76,4 +76,5 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
 }
+
 

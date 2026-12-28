@@ -1,7 +1,8 @@
 package com.onebyone.player.ui.components
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +16,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
@@ -51,25 +53,31 @@ fun OneByOneSlider(
             .height(touchHeight)
             .pointerInput(valueRange, enabled) {
                 if (!enabled) return@pointerInput
-                detectTapGestures { offset ->
-                    val r = thumbRadius.toPx()
-                    val usable = (size.width - 2f * r).coerceAtLeast(1f)
-                    val f = ((offset.x - r) / usable).coerceIn(0f, 1f)
-                    latestOnChange(valueRange.start + f * span)
+                // One gesture handler for taps and drags. The down event is claimed right away, so an
+                // ancestor (e.g. the vertical scroll of the equalizer panel) can never steal the pointer
+                // and cancel a horizontal drag. The thumb follows the finger from the press until release.
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    fun emit(x: Float) {
+                        val r = thumbRadius.toPx()
+                        val usable = (size.width - 2f * r).coerceAtLeast(1f)
+                        val f = ((x - r) / usable).coerceIn(0f, 1f)
+                        latestOnChange(valueRange.start + f * span)
+                    }
+                    emit(down.position.x)
+                    val pointerId = down.id
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        if (change.positionChanged()) emit(change.position.x)
+                        change.consume()
+                    }
                     latestOnFinished?.invoke()
-                }
-            }
-            .pointerInput(valueRange, enabled) {
-                if (!enabled) return@pointerInput
-                detectHorizontalDragGestures(
-                    onDragEnd = { latestOnFinished?.invoke() },
-                    onDragCancel = { latestOnFinished?.invoke() },
-                ) { change, _ ->
-                    change.consume()
-                    val r = thumbRadius.toPx()
-                    val usable = (size.width - 2f * r).coerceAtLeast(1f)
-                    val f = ((change.position.x - r) / usable).coerceIn(0f, 1f)
-                    latestOnChange(valueRange.start + f * span)
                 }
             },
     ) {

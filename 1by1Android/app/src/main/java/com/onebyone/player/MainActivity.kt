@@ -41,6 +41,7 @@ import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.TrackDetails
 import com.onebyone.player.model.TrackItem
 import com.onebyone.player.ui.MainScreen
+import com.onebyone.player.ui.dancer.DancerCatalog
 import com.onebyone.player.ui.theme.OneByOneFonts
 import com.onebyone.player.ui.theme.OneByOneTheme
 import com.onebyone.player.ui.theme.OneByOneThemes
@@ -167,7 +168,11 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val playback by playerController.state.collectAsState()
+            // Single source of truth for settings: the application flow, so every settings change
+            // (fonts, theme, ...) reaches the theme and the UI even if it was made outside this activity.
+            val settingsState by app.settingsFlow.collectAsState()
+            val playbackState = playerController.state.collectAsState()
+            val playback by playbackState
             val systemDark = isSystemInDarkTheme()
             val activePalette = remember(settingsState.themeName, systemDark) {
                 OneByOneThemes.resolve(settingsState.themeName, systemDark)
@@ -202,7 +207,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 MainScreen(
                     settings = settingsState,
-                    playback = playback,
+                    playbackState = playbackState,
                     breadcrumbs = scanResultState.breadcrumbs,
                     canNavigateUp = scanResultState.parentPathOrUri != null,
                     folders = scanResultState.folders,
@@ -262,8 +267,10 @@ class MainActivity : ComponentActivity() {
                     onEqBandChange = { idx, db -> playerController.setEqBand(idx, db) },
                     onEqPresetSelect = { playerController.applyEqPreset(it) },
                     onEqReset = { playerController.resetEq() },
-                    onSpeedChange = { s -> playerController.setSpeedAndPitch(s, playback.pitch) },
-                    onPitchChange = { p -> playerController.setSpeedAndPitch(playback.speed, p) },
+                    // While dragging only the UI state follows the finger; player + storage are updated on release.
+                    onSpeedChange = { s -> playerController.previewSpeedAndPitch(s, playbackState.value.pitch) },
+                    onPitchChange = { p -> playerController.previewSpeedAndPitch(playbackState.value.speed, p) },
+                    onSpeedPitchChangeFinished = { playerController.commitSpeedAndPitch() },
                     onResetSpeedPitch = { playerController.setSpeedAndPitch(1.0f, 1.0f) },
                     onSelectTheme = { name ->
                         updateSettings { copy(themeName = name) }
@@ -279,6 +286,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestStoragePermission = { requestStorageAndNotificationPermissions() },
                     onPickSoundFont = { soundFontPickerLauncher.launch(arrayOf("*/*")) },
+                    onSelectDancer = { id ->
+                        updateSettings { copy(dancerId = DancerCatalog.sanitize(id)) }
+                    },
                     onSelectNotificationArtwork = { mode ->
                         updateSettings { copy(notificationArtwork = mode) }
                         playerController.refreshNotificationArtwork()
@@ -327,11 +337,7 @@ class MainActivity : ComponentActivity() {
             playerController.state.value.isPlaying
         ) {
             runCatching {
-                startActivity(
-                    Intent(this, LockscreenCassetteActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    }
-                )
+                LockscreenCassetteActivity.launch(this)
             }
         }
         val grantedNow = checkAudioStoragePermission()
@@ -635,5 +641,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
 
 

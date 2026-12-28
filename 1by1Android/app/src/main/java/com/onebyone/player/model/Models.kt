@@ -141,6 +141,8 @@ data class PlayerSettings(
     val cassetteOrientationLocked: Boolean = false,
     /** Settings -> Display -> Item height: track/folder row height as a percentage (50..200, default 100). */
     val listItemHeightPct: Int = ListItemHeight.DEFAULT,
+    /** Settings -> Display -> Animation: "cassette" (default) or one of the 9 dancer ids. */
+    val dancerId: String = "cassette",
 )
 
 data class PlaybackUiState(
@@ -411,3 +413,4 @@ object ListItemHeight {
     /** Row height in dp for [pct] percent of the default 29 dp row. */
     fun rowHeightDp(pct: Int): Float = BASE_ROW_HEIGHT_DP * (sanitize(pct) / 100f)
 }
+

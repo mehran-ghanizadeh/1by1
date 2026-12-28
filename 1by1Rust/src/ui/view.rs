@@ -38,6 +38,15 @@ enum Slider {
     Pitch,
 }
 
+/// In-progress drag of the Settings sidebar divider.
+#[derive(Clone, Copy)]
+struct SettingsSidebarDrag {
+    /// Pointer x where the drag started.
+    start_x: Pixels,
+    /// Sidebar width (rem) when the drag started, so grabbing off-centre does not jump.
+    start_width_rem: f32,
+}
+
 pub struct PlayerView {
     pub state: PlayerState,
     theme: Theme,
@@ -63,6 +72,16 @@ pub struct PlayerView {
     speed_bounds: Rc<Cell<Bounds<Pixels>>>,
     pitch_bounds: Rc<Cell<Bounds<Pixels>>>,
     dragging: Option<Slider>,
+    /// A slider drag was ended by the window-level release handler (equalizer panel); the root's
+    /// mouse-up then swallows that release so it does not click whatever is underneath.
+    slider_release_pending: bool,
+    /// Drag of the Settings sidebar divider, if any.
+    settings_sidebar_drag: Option<SettingsSidebarDrag>,
+    /// The divider drag was ended by the window-level release handler; the Settings overlay's
+    /// mouse-up then swallows that release so nothing underneath reacts to it.
+    settings_sidebar_release_pending: bool,
+    /// Bounds of the Settings body row (sidebar + divider + content), measured during prepaint.
+    settings_split_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// While dragging the seek bar, the preview position (applied on release).
     seek_preview: Option<f32>,
     focused_once: bool,
@@ -72,6 +91,8 @@ pub struct PlayerView {
     eq_preset_menu_open: bool,
     /// Which font dropdown (English or Persian) is currently open in Settings -> Font.
     open_font_dropdown: Option<FontDropdownKind>,
+    /// Animation / dancer popup dropdown in Settings -> Display is open.
+    animation_dropdown_open: bool,
     /// Cached list of all installed font family names from the OS text system.
     system_fonts_cache: Vec<String>,
     /// Set once the window icon has been applied (the HWND may not exist on the first frame).
@@ -80,13 +101,21 @@ pub struct PlayerView {
     border_applied: Option<(u32, bool)>,
     /// Animated cassette shown at the right of the now-playing title, above the track time.
     cassette: crate::ui::cassette::CassetteWidget,
+    /// Lazy single-active-dancer frame cache + speed-scaled animator for Expanded & Floating views.
+    dancer: crate::ui::dancer::DancerWidget,
     /// Live tape-spool + reel overlay (crop of the cassette), rebuilt when progress or angle changes.
     cassette_overlay: Option<std::sync::Arc<gpui::RenderImage>>,
-    cassette_overlay_key: Option<(u32, u32, u8)>,
+    cassette_overlay_key: Option<(u32, u32, u8, u8, u8)>,
     /// Same overlay at the mini shell's resolution, for the small cassette in the now-playing row
     /// (the full-resolution overlay would be minified ~10x there and look pixelated).
     cassette_overlay_compact: Option<std::sync::Arc<gpui::RenderImage>>,
     cassette_overlay_mini: Option<std::sync::Arc<gpui::RenderImage>>,
+    /// Overlay key each cached overlay variant was built for (variants not on screen are not rebuilt).
+    cassette_overlay_full_key: Option<(u32, u32, u8, u8, u8)>,
+    cassette_overlay_compact_key: Option<(u32, u32, u8, u8, u8)>,
+    cassette_overlay_mini_key: Option<(u32, u32, u8, u8, u8)>,
+    /// Cached size of the now-playing file, so the status bar does not stat the disk every frame.
+    now_file_len: std::cell::RefCell<Option<(std::path::PathBuf, Option<u64>)>>,
     /// The cassette is expanded to fill the window width above the seek slider.
     cassette_expanded: bool,
     /// True when the window is in frameless, transparent, always-on-top floating cassette mode.
@@ -103,7 +132,16 @@ pub struct PlayerView {
     now_tags_pending: Option<std::path::PathBuf>,
     integration_state: platform::IntegrationState,
     integration_status: Option<String>,
-    /// Bounds of the rename text box, used to place the caret hit area (unused for layout).
+    /// Visual Studio VSIX embedding config (empty in standalone mode).
+    embed: platform::EmbedConfig,
+    /// True once the GPUI HWND has been reparented into the VS host container.
+    embed_attached: bool,
+    /// Visual Studio Environment English font family (used instead of settings.font_family in embed mode).
+    vs_font_family: Option<String>,
+    /// Duplex Named Pipe IPC client to Visual Studio (None in standalone mode).
+    ipc: Option<platform::IpcClient>,
+    /// Last track title sent to Visual Studio over IPC to avoid duplicate messages.
+    last_sent_title: String,
     _tick: gpui::Task<()>,
 }
 
@@ -197,31 +235,69 @@ fn render_toggle_switch(id: impl Into<gpui::ElementId>, enabled: bool, t: Theme)
 }
 
 impl PlayerView {
-    pub fn new(state: PlayerState, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::resolve(&state.theme);
+    pub fn new(state: PlayerState, embed: platform::EmbedConfig, cx: &mut Context<Self>) -> Self {
+        let is_embedded = embed.is_embedded();
+        let theme = if is_embedded {
+            let (bg, fg, accent) = embed.vs_theme_colors();
+            Theme::from_vs_theme(bg, fg, accent)
+        } else {
+            Theme::resolve(&state.theme)
+        };
+        let vs_font_family = if is_embedded {
+            embed.vs_font_family().map(|s| s.to_string())
+        } else {
+            None
+        };
+        let ipc = if is_embedded {
+            let client = embed.ipc_pipe.as_deref().and_then(platform::IpcClient::connect);
+            if let Some(ref c) = client {
+                c.send(&platform::IpcOutbound::Ready);
+            }
+            client
+        } else {
+            None
+        };
         let tick = cx.spawn(async move |this, cx| {
             let mut step: u32 = 0;
             loop {
-                let wait_ms = if platform::is_taskbar_thumbnail_active() { 55 } else { 80 };
+                let wait_ms = if is_embedded {
+                    50
+                } else if platform::is_taskbar_thumbnail_active() {
+                    55
+                } else {
+                    80
+                };
                 cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
                 step = step.wrapping_add(1);
                 let alive = this.update(cx, |this, cx| {
-                    let cmds = platform::drain_media_commands();
+                    let had_ipc = this.poll_ipc(cx);
+                    let cmds = if this.is_embedded() {
+                        Vec::new()
+                    } else {
+                        platform::drain_media_commands()
+                    };
                     let had_cmds = !cmds.is_empty();
                     for cmd in cmds {
                         this.state.apply_media_command(cmd);
                     }
                     let ticked = this.state.tick();
                     let playing = this.state.status() == PlaybackStatus::Playing;
-                    let thumb_active = playing && platform::is_taskbar_thumbnail_active();
+                    let thumb_active = !this.is_embedded() && playing && platform::is_taskbar_thumbnail_active();
                     if thumb_active {
-                        this.cassette.advance(crate::ui::cassette::Motion::Playing, std::time::Instant::now());
+                        this.cassette.advance_with_speed(
+                            crate::ui::cassette::Motion::Playing,
+                            std::time::Instant::now(),
+                            this.state.speed,
+                        );
                         this.sync_taskbar_cassette();
                     }
                     if step % 25 == 0 {
                         this.persist_window_session();
                     }
-                    if had_cmds || ticked || platform::has_floating_exit_request() {
+                    if this.is_embedded() {
+                        this.sync_ipc_title();
+                    }
+                    if had_ipc || had_cmds || ticked || (!this.is_embedded() && platform::has_floating_exit_request()) {
                         this.sync_platform_media();
                         cx.notify();
                     } else if this.state.is_separating() {
@@ -263,20 +339,30 @@ impl PlayerView {
             speed_bounds: Rc::new(Cell::new(Bounds::default())),
             pitch_bounds: Rc::new(Cell::new(Bounds::default())),
             dragging: None,
+            slider_release_pending: false,
+            settings_sidebar_drag: None,
+            settings_sidebar_release_pending: false,
+            settings_split_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_preview: None,
             focused_once: false,
             settings_open: false,
             eq_open: false,
             eq_preset_menu_open: false,
             open_font_dropdown: None,
+            animation_dropdown_open: false,
             system_fonts_cache: cx.text_system().all_font_names(),
             icon_applied: false,
             border_applied: None,
             cassette: crate::ui::cassette::CassetteWidget::default(),
+            dancer: crate::ui::dancer::DancerWidget::default(),
             cassette_overlay: None,
             cassette_overlay_key: None,
             cassette_overlay_compact: None,
             cassette_overlay_mini: None,
+            cassette_overlay_full_key: None,
+            cassette_overlay_compact_key: None,
+            cassette_overlay_mini_key: None,
+            now_file_len: std::cell::RefCell::new(None),
             cassette_expanded: false,
             floating_cassette: false,
             cassette_area_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -287,10 +373,91 @@ impl PlayerView {
             now_tags_pending: None,
             integration_state: platform::IntegrationState::default(),
             integration_status: None,
+            embed,
+            embed_attached: false,
+            vs_font_family,
+            ipc,
+            last_sent_title: String::new(),
             _tick: tick,
         };
         view.load_durations(cx);
         view
+    }
+
+    fn is_embedded(&self) -> bool {
+        self.embed.is_embedded()
+    }
+
+    /// Active English UI font family: Visual Studio's Environment font in --embed mode,
+    /// or the user's chosen English font in standalone mode.
+    fn effective_english_font(&self) -> String {
+        if self.is_embedded() {
+            if let Some(ref f) = self.vs_font_family {
+                let trimmed = f.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            return "Segoe UI".to_string();
+        }
+        fonts::resolve_english_family(&self.state.font_family)
+    }
+
+    fn poll_ipc(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut cmds = Vec::new();
+        if let Some(ref ipc) = self.ipc {
+            while let Some(cmd) = ipc.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        if cmds.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for cmd in cmds {
+            match cmd {
+                platform::IpcCommand::SetTheme { bg, fg, accent, font } => {
+                    self.theme = Theme::from_vs_theme(&bg, &fg, &accent);
+                    if let Some(f) = font {
+                        let trimmed = f.trim();
+                        if !trimmed.is_empty() {
+                            self.vs_font_family = Some(trimmed.to_string());
+                        }
+                    }
+                    changed = true;
+                }
+                platform::IpcCommand::SetFont { font } => {
+                    let trimmed = font.trim();
+                    if !trimmed.is_empty() {
+                        self.vs_font_family = Some(trimmed.to_string());
+                        changed = true;
+                    }
+                }
+                platform::IpcCommand::Resize { width, height } => {
+                    platform::resize_embedded_window(width, height);
+                }
+                platform::IpcCommand::Focus => {
+                    platform::focus_embedded_window();
+                }
+                platform::IpcCommand::Shutdown => {
+                    cx.quit();
+                }
+            }
+        }
+        changed
+    }
+
+    fn sync_ipc_title(&mut self) {
+        let Some(ref ipc) = self.ipc else { return; };
+        let title = if self.state.status() == PlaybackStatus::Stopped {
+            String::new()
+        } else {
+            self.state.media_metadata().title
+        };
+        if title != self.last_sent_title {
+            self.last_sent_title = title.clone();
+            ipc.send(&platform::IpcOutbound::TitleChanged { title });
+        }
     }
 
     /// Probes track lengths off the UI thread, one by one, and applies them if the folder is still shown.
@@ -458,8 +625,9 @@ impl PlayerView {
             return;
         }
         if key == "escape" {
-                if self.open_font_dropdown.is_some() {
+                if self.open_font_dropdown.is_some() || self.animation_dropdown_open {
                     self.open_font_dropdown = None;
+                    self.animation_dropdown_open = false;
                 } else {
                     self.settings_open = false;
                 }
@@ -927,6 +1095,188 @@ impl PlayerView {
             )
     }
 
+    fn render_animation_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use crate::ui::dancer;
+        let t = self.theme;
+        let open = self.animation_dropdown_open;
+        let current_id = dancer::sanitize_animation(&self.state.animation);
+        let current_name = dancer::display_name(current_id);
+
+        let trigger = div()
+            .id("animation-dropdown-trigger")
+            .h(rems(1.875))
+            .w_full()
+            .px(rems(0.625))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(rems(0.5))
+            .rounded(rems(0.25))
+            .border_1()
+            .border_color(if open { t.accent } else { t.subtle })
+            .text_size(rems(0.8125))
+            .cursor_pointer()
+            .hover(|h| h.bg(t.hover))
+            .child(div().flex_1().min_w_0().truncate().child(current_name))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(rems(0.6875))
+                    .opacity(0.65)
+                    .child(if open { "▲" } else { "▼" }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.animation_dropdown_open = !this.animation_dropdown_open;
+                    this.open_font_dropdown = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+
+        let mut dropdown_wrap = div()
+            .relative()
+            .w_full()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.animation_dropdown_open {
+                    this.animation_dropdown_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(trigger);
+
+        if open {
+            let mut items = div()
+                .id("animation-dropdown-list")
+                .max_h(rems(13.5))
+                .overflow_y_scroll()
+                .p(rems(0.25))
+                .flex()
+                .flex_col()
+                .gap(rems(0.0625));
+
+            for (idx, opt) in dancer::ANIMATION_OPTIONS.iter().enumerate() {
+                let is_sel = current_id == opt.id;
+                let pick_id = opt.id;
+                items = items.child(
+                    div()
+                        .id(("animation-opt", idx))
+                        .h(rems(1.625))
+                        .px(rems(0.5))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .rounded(rems(0.1875))
+                        .text_size(rems(0.78125))
+                        .cursor_pointer()
+                        .when(is_sel, |d| d.bg(t.accent.opacity(0.22)).text_color(t.accent))
+                        .when(!is_sel, |d| d.hover(|h| h.bg(t.hover)))
+                        .child(div().flex_1().min_w_0().truncate().child(opt.name))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.set_animation(pick_id);
+                                if this.floating_cassette {
+                                    platform::set_floating_aspect_ratio(floating_aspect_for(&this.state.animation));
+                                }
+                                this.animation_dropdown_open = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+
+            let menu = div()
+                .id("animation-dropdown-menu")
+                .absolute()
+                .top(rems(2.125))
+                .left_0()
+                .right_0()
+                .rounded(rems(0.375))
+                .border_1()
+                .border_color(t.subtle)
+                .bg(t.bg)
+                .shadow(floating_shadow())
+                .occlude()
+                .child(items);
+            dropdown_wrap = dropdown_wrap.child(deferred(menu).with_priority(10));
+        }
+
+        let mut section = div().flex().flex_col().gap(rems(0.375)).w_full().child(dropdown_wrap);
+
+        const PREVIEW_DESC: &str = "Shown in expanded and floating views · mini list & taskbar keep cassette";
+        // Small preview directly underneath the dropdown when a dancer is selected.
+        if dancer::is_dancer(current_id) {
+            if let Some(preview_img) = self.dancer.preview_image() {
+                section = section.child(
+                    div()
+                        .w_full()
+                        .h(px(88.0))
+                        .px(rems(0.625))
+                        .py(rems(0.25))
+                        .rounded(rems(0.375))
+                        .border_1()
+                        .border_color(t.subtle)
+                        .bg(t.hover.opacity(0.45))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(rems(0.75))
+                        .child(
+                            img(preview_img)
+                                .id("animation-preview-img")
+                                .w(px(86.0))
+                                .h(px(80.0))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .id("animation-preview-text")
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.125))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(rems(0.8125))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(current_name),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(rems(0.6875))
+                                        .opacity(0.65)
+                                        .child(PREVIEW_DESC),
+                                )
+                                .tooltip({
+                                    let tip_theme = t;
+                                    let tip: SharedString = format!("{current_name} — {PREVIEW_DESC}").into();
+                                    move |_, cx| {
+                                        let text = tip.clone();
+                                        cx.new(|_| TitlebarTooltip { text, theme: tip_theme }).into()
+                                    }
+                                }),
+                        ),
+                );
+            }
+        }
+
+        section
+    }
+
     fn render_font_dropdown(
         &self,
         kind: FontDropdownKind,
@@ -1103,7 +1453,7 @@ impl PlayerView {
 
     fn render_font_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let eng = fonts::resolve_english_family(&self.state.font_family);
+        let eng = self.effective_english_font();
         let fa = fonts::resolve_persian_family(&self.state.persian_font_family);
 
         let toggle = |id: &'static str, label: &'static str, on: bool| {
@@ -1144,14 +1494,16 @@ impl PlayerView {
             .flex()
             .flex_col()
             .gap(rems(0.625))
-            .child(self.render_font_dropdown(
-                FontDropdownKind::English,
-                "English font",
-                &eng,
-                fonts::EMBEDDED_ENGLISH_FONTS,
-                "Aa 123",
-                cx,
-            ))
+            .when(!self.is_embedded(), |s| {
+                s.child(self.render_font_dropdown(
+                    FontDropdownKind::English,
+                    "English font",
+                    &eng,
+                    fonts::EMBEDDED_ENGLISH_FONTS,
+                    "Aa 123",
+                    cx,
+                ))
+            })
             .child(self.render_font_dropdown(
                 FontDropdownKind::Persian,
                 "Persian / Arabic font",
@@ -1387,6 +1739,49 @@ impl PlayerView {
     }
 
     // ---------------- equalizer panel ----------------
+
+    /// Window-level mouse tracking for slider drags started inside the equalizer panel.
+    ///
+    /// GPUI only delivers `on_mouse_move` / `on_mouse_up` to elements whose hitbox is hovered, and an
+    /// occluding element (the panel, or the scrim behind it) hides every hitbox behind it, including
+    /// the root's. Listeners registered straight on the window are not hover-gated, so a drag keeps
+    /// following the pointer even when it leaves the panel, and the release always ends the drag.
+    /// While the pointer is over the panel the panel's own handlers run first and this is a no-op.
+    fn eq_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || ev.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    v.update(cx, |this, cx| {
+                        if let Some(s) = this.dragging {
+                            this.apply_drag(s, ev.position, false);
+                            cx.notify();
+                        }
+                    });
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    v.update(cx, |this, cx| {
+                        if let Some(s) = this.dragging.take() {
+                            this.apply_drag(s, ev.position, true);
+                            this.slider_release_pending = true;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
 
     /// Horizontal slider for Speed / Pitch: label, track, readout.
     fn render_eq_hslider(
@@ -1632,6 +2027,26 @@ impl PlayerView {
             .text_color(t.fg)
             .shadow(floating_shadow())
             .occlude()
+            // The panel (and the scrim behind it) occlude the pointer, so the root's mouse-move /
+            // mouse-up handlers never see the pointer while it is over the panel. Track slider
+            // drags (EQ bands, Speed, Pitch) here as well, otherwise they only react to the click.
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(s) = this.dragging {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.apply_drag(s, ev.position, false);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    if let Some(s) = this.dragging.take() {
+                        this.apply_drag(s, ev.position, true);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(header)
             .child(
                 div()
@@ -1686,6 +2101,7 @@ impl PlayerView {
             .top_0()
             .left_0()
             .size_full()
+            .child(self.eq_drag_tracker(cx))
             .child(
                 div()
                     .id("eq-scrim")
@@ -1771,6 +2187,53 @@ impl PlayerView {
         self.set_scroll_offset(drag.target, m.offset_for_thumb_top(y - drag.grab, scrollbar::min_thumb_px(rem)));
     }
 
+    /// Window-level mouse tracking for scrollbar thumb drags.
+    ///
+    /// The scrollbar strips call .occlude(), and GPUI's hit test stops at an occluding hitbox,
+    /// so the root (and the Settings overlay) are not "hovered" while the pointer is over a
+    /// scrollbar. Their \`on_mouse_move\` / \`on_mouse_up\` handlers therefore never ran during a
+    /// thumb drag. Window mouse listeners are not subject to hit testing, so this invisible
+    /// canvas registers them and keeps the drag following the pointer anywhere in the window,
+    /// ending it on mouse-up anywhere (or when the button is no longer held).
+    fn scroll_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_move = cx.listener(|this, ev: &MouseMoveEvent, window: &mut Window, cx| {
+            if this.scroll_drag.is_none() {
+                return;
+            }
+            if ev.pressed_button == Some(MouseButton::Left) {
+                let rem: f32 = window.rem_size().into();
+                this.drag_scrollbar(ev.position.y, rem);
+            } else {
+                this.scroll_drag = None;
+            }
+            cx.notify();
+        });
+        let on_up = cx.listener(|this, _ev: &MouseUpEvent, _window: &mut Window, cx| {
+            if this.scroll_drag.take().is_some() {
+                cx.notify();
+            }
+        });
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Bubble {
+                        on_move(ev, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        on_up(ev, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
     // ---------------- settings page ----------------
 
 
@@ -1778,6 +2241,130 @@ impl PlayerView {
         self.state.theme = pref.to_string();
         self.theme = Theme::resolve(pref);
         self.state.persist();
+    }
+
+    /// Width (rem) of the Settings body row as measured on the previous frame (0 before the first).
+    fn settings_body_width_rem(&self, rem: f32) -> f32 {
+        if rem <= 0.0 {
+            return 0.0;
+        }
+        let w: f32 = self.settings_split_bounds.get().size.width.into();
+        w / rem
+    }
+
+    /// Sidebar width (rem) currently shown, clamped to the measured Settings body.
+    fn shown_settings_sidebar_width(&self, rem: f32) -> f32 {
+        crate::state::settings::effective_settings_sidebar_width(
+            self.state.settings_sidebar_width,
+            self.settings_body_width_rem(rem),
+        )
+    }
+
+    /// Moves the Settings sidebar divider with the pointer. Updates the live width only; the
+    /// result is written to settings.json once, when the drag is released.
+    fn drag_settings_sidebar(&mut self, x: Pixels, rem: f32) {
+        let Some(drag) = self.settings_sidebar_drag else { return };
+        let rem = rem.max(1.0);
+        let dx: f32 = (x - drag.start_x).into();
+        let wanted = drag.start_width_rem + dx / rem;
+        let next = crate::state::settings::effective_settings_sidebar_width(wanted, self.settings_body_width_rem(rem));
+        self.state.set_settings_sidebar_width_live(next);
+    }
+
+    /// Ends a Settings sidebar divider drag and saves the chosen width. Returns true if a drag was active.
+    fn finish_settings_sidebar_drag(&mut self) -> bool {
+        if self.settings_sidebar_drag.take().is_some() {
+            self.state.persist();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Window-level mouse tracking for the Settings sidebar divider drag.
+    ///
+    /// The Settings page is an occluding overlay, so element handlers only see the pointer while it
+    /// is over them; listeners registered straight on the window are not hover-gated, so the drag
+    /// keeps following a fast pointer anywhere in the window and the release always ends it.
+    fn settings_sidebar_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture {
+                        return;
+                    }
+                    let rem: f32 = window.rem_size().into();
+                    v.update(cx, |this, cx| {
+                        if this.settings_sidebar_drag.is_none() {
+                            return;
+                        }
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            this.drag_settings_sidebar(ev.position.x, rem);
+                            cx.notify();
+                        }
+                        cx.notify();
+                    });
+                });
+                let v = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    v.update(cx, |this, cx| {
+                        if this.finish_settings_sidebar_drag() {
+                            this.settings_sidebar_release_pending = true;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// Draggable divider between the Settings sidebar and the content pane: an invisible ~8 px
+    /// hit strip with the crisp 1 px divider line centred in it.
+    fn render_settings_sidebar_divider(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let active = self.settings_sidebar_drag.is_some();
+        let group = "settings-sidebar-divider";
+        div()
+            .id("settings-sidebar-divider")
+            .group(group)
+            .relative()
+            .w(rems(crate::state::settings::SETTINGS_SIDEBAR_DIVIDER_REM))
+            .flex_shrink_0()
+            .h_full()
+            .cursor_col_resize()
+            .when(!active, |s| s.hover(|h| h.bg(t.hover.opacity(0.6))))
+            .when(active, |s| s.bg(t.accent.opacity(0.12)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(0.5))
+                    .when(!active, |s| {
+                        s.w(px(1.)).ml(px(-0.5)).bg(t.subtle).group_hover(group, |g| g.bg(t.accent.opacity(0.7)))
+                    })
+                    .when(active, |s| s.w(px(2.)).ml(px(-1.)).bg(t.accent)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    let rem: f32 = window.rem_size().into();
+                    let start_width_rem = this.shown_settings_sidebar_width(rem);
+                    this.settings_sidebar_drag = Some(SettingsSidebarDrag { start_x: ev.position.x, start_width_rem });
+                    this.settings_sidebar_release_pending = false;
+                    this.scroll_drag = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
     }
 
     /// Full-content settings page: back button + title, a category sidebar on the left and the
@@ -1901,7 +2488,7 @@ impl PlayerView {
             theme_grid = theme_grid.child(row);
         }
 
-        let category = self.settings_category;
+        let category = self.settings_category.normalize(self.is_embedded());
         let label = |text: &'static str| div().text_size(rems(0.78125)).opacity(0.7).child(text);
         let mut content = div()
             .id("settings-content")
@@ -1953,17 +2540,24 @@ impl PlayerView {
                                 }),
                             ),
                     );
+                let embedded = self.is_embedded();
                 content
-                    .child(label("Theme"))
-                    .child(theme_row)
-                    .child(label("Colour themes").mt(rems(0.25)))
-                    .child(theme_grid)
+                    .when(!embedded, |s| {
+                        s.child(label("Theme"))
+                            .child(theme_row)
+                            .child(label("Colour themes").mt(rems(0.25)))
+                            .child(theme_grid)
+                    })
+                    .child(label("Animation").when(!embedded, |l| l.mt(rems(0.5))))
+                    .child(self.render_animation_section(cx))
                     .child(label("Display zoom").mt(rems(0.5)))
                     .child(self.render_zoom_row(cx))
                     .child(label("Item height").mt(rems(0.5)))
                     .child(self.render_item_height_row(cx))
-                    .child(label("Taskbar").mt(rems(0.5)))
-                    .child(taskbar_row)
+                    .when(!embedded, |s| {
+                        s.child(label("Taskbar").mt(rems(0.5)))
+                            .child(taskbar_row)
+                    })
             }
             SettingsCategory::Font => content.child(self.render_font_section(cx)),
             SettingsCategory::Integration => content.child(self.render_integration_section(cx)),
@@ -2019,7 +2613,8 @@ impl PlayerView {
             }
         };
 
-        // sidebar
+        // sidebar (width is user-resizable via the divider, stored in rem so it follows UI zoom)
+        let sidebar_width = self.shown_settings_sidebar_width(16. * fonts::clamp_zoom(self.state.ui_zoom));
         let mut sidebar_items = div()
             .id("settings-sidebar-scroll")
             .size_full()
@@ -2029,7 +2624,7 @@ impl PlayerView {
             .flex_col()
             .gap(rems(0.125))
             .pr(rems(0.25));
-        for (i, cat) in SettingsCategory::ALL.into_iter().enumerate() {
+        for (i, &cat) in SettingsCategory::visible(self.is_embedded()).iter().enumerate() {
             let selected = cat == category;
             let color = if selected { t.accent } else { t.fg };
             sidebar_items = sidebar_items.child(
@@ -2077,6 +2672,7 @@ impl PlayerView {
             .p(rems(0.625))
             // swallow clicks so nothing underneath reacts
             .occlude()
+            .child(self.settings_sidebar_drag_tracker(cx))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if ev.pressed_button != Some(MouseButton::Left) {
                     return;
@@ -2090,6 +2686,12 @@ impl PlayerView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
+                    if this.settings_sidebar_drag.is_some() || std::mem::take(&mut this.settings_sidebar_release_pending) {
+                        // Ends the divider drag: keep the release from clicking whatever is underneath.
+                        this.finish_settings_sidebar_drag();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                     if this.scroll_drag.take().is_some() {
                         cx.notify();
                     }
@@ -2114,6 +2716,7 @@ impl PlayerView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    this.finish_settings_sidebar_drag();
                                     this.settings_open = false;
                                     cx.notify();
                                 }),
@@ -2132,21 +2735,28 @@ impl PlayerView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .relative()
                     .flex()
                     .flex_row()
-                    .gap(rems(0.5))
+                    .child({
+                        let bounds = self.settings_split_bounds.clone();
+                        canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                    })
                     .child(
                         div()
                             .relative()
-                            .w(rems(8.25))
+                            .w(rems(sidebar_width))
                             .flex_shrink_0()
                             .h_full()
                             .pr(rems(0.375))
-                            .border_r_1()
-                            .border_color(t.subtle)
                             .child(sidebar_items)
                             .children(self.scrollbar_for("settings-sidebar-bar", ScrollTarget::SettingsSidebar, cx)),
                     )
+                    .child(self.render_settings_sidebar_divider(cx))
                     .child(
                         div()
                             .relative()
@@ -2607,7 +3217,30 @@ impl PlayerView {
 
     // ---------------- taskbar progress, thumbnail toolbar & SMTC ----------------
 
+    /// Status-bar file info ("MP3 · 320 kbps · 04:12") with the file size cached per track.
+    /// The previous code called std::fs::metadata on every redraw; while scrolling, every wheel
+    /// step redraws, and a disk stat (often hooked by antivirus) on each frame made scrolling lag.
+    fn cached_current_file_info(&self) -> String {
+        let Some(path) = self.state.now_playing_file() else {
+            *self.now_file_len.borrow_mut() = None;
+            return String::new();
+        };
+        let cached = self.now_file_len.borrow().as_ref().filter(|(p, _)| p == path).map(|(_, len)| *len);
+        let len = match cached {
+            Some(len) => len,
+            None => {
+                let len = std::fs::metadata(path).ok().map(|m| m.len());
+                *self.now_file_len.borrow_mut() = Some((path.to_path_buf(), len));
+                len
+            }
+        };
+        self.state.current_file_info_with_len(len)
+    }
+
     fn sync_platform_media(&self) {
+        if self.is_embedded() {
+            return;
+        }
         let status = self.state.status();
         let total = self.state.duration().as_secs_f32();
         let fraction = if total > 0.0 { self.state.position().as_secs_f32() / total } else { 0.0 };
@@ -2626,6 +3259,10 @@ impl PlayerView {
     }
 
     fn sync_taskbar_cassette(&self) {
+        debug_assert!(!crate::ui::dancer::stage_uses_dancer(
+            &self.state.animation,
+            crate::ui::dancer::RenderSurface::TaskbarThumbnail,
+        ));
         let status = self.state.status();
         let total = self.state.duration();
         let total_secs = total.as_secs();
@@ -2659,8 +3296,10 @@ impl PlayerView {
             .unwrap_or_default();
         platform::update_taskbar_cassette(crate::ui::cassette::TaskbarCassetteSnapshot {
             shell: self.cassette.current_shell(),
+            model: self.cassette.current_model(),
             label_hue: self.cassette.current_hue(),
             tape: self.cassette.current_tape(),
+            hub: self.cassette.current_hub(),
             progress,
             reel_angle_deg: self.cassette.reel_angle(),
             playing: status == PlaybackStatus::Playing,
@@ -2674,6 +3313,9 @@ impl PlayerView {
     }
 
     fn persist_window_session(&mut self) {
+        if self.is_embedded() {
+            return;
+        }
         let cur = platform::current_window_rect();
         if self.floating_cassette {
             self.state.sync_persisted_session(None, cur);
@@ -3579,15 +4221,15 @@ impl PlayerView {
                         this.cassette.set_art(art.clone());
                         platform::set_taskbar_cassette_art(art.clone());
                         this.cassette.mark_requested();
-                        (this.cassette.current_hue(), this.cassette.current_shell())
+                        (this.cassette.current_hue(), this.cassette.current_shell(), this.cassette.current_model())
                     });
-                    let Ok((hue, shell)) = hue else { return };
+                    let Ok((hue, shell, model)) = hue else { return };
                     let images = cx.background_executor().spawn({
                         let art = art.clone();
-                        async move { art.render_shell_sets(hue, shell) }
+                        async move { art.render_model_sets(hue, shell, model) }
                     }).await;
                     let _ = this.update(cx, |this, cx| {
-                        for img in this.cassette.install_images(hue, shell, images) {
+                        for img in this.cassette.install_model_images(hue, shell, model, images) {
                             cx.drop_image(img, None);
                         }
                         cx.notify();
@@ -3604,12 +4246,13 @@ impl PlayerView {
             self.cassette.mark_requested();
             let hue = self.cassette.current_hue();
             let shell = self.cassette.current_shell();
+            let model = self.cassette.current_model();
             // Build the recoloured frames in the background; the previous colour stays
             // visible until they are ready, so changing tracks never stalls the UI.
             cx.spawn(async move |this, cx| {
-                let images = cx.background_executor().spawn(async move { art.render_shell_sets(hue, shell) }).await;
+                let images = cx.background_executor().spawn(async move { art.render_model_sets(hue, shell, model) }).await;
                 let _ = this.update(cx, |this, cx| {
-                    for img in this.cassette.install_images(hue, shell, images) {
+                    for img in this.cassette.install_model_images(hue, shell, model, images) {
                         cx.drop_image(img, None);
                     }
                     cx.notify();
@@ -3622,16 +4265,45 @@ impl PlayerView {
             PlaybackStatus::Paused => Motion::Paused,
             PlaybackStatus::Stopped => Motion::Stopped,
         };
-        self.cassette.advance(motion, std::time::Instant::now());
-        self.sync_cassette_overlay(cx);
-        if motion == Motion::Playing && self.cassette.current_image().is_some() {
-            // Redraw at display refresh while playing so the 40 ms GIF frames advance smoothly.
+        let now = std::time::Instant::now();
+        let speed = self.state.speed;
+        self.cassette.advance_with_speed(motion, now, speed);
+        self.sync_cassette_overlay(window, cx);
+
+        // Lazily load ONLY the active dancer's 30 frames when expanded/floating view needs it,
+        // and evict previous frames immediately to keep RAM tiny.
+        let need_dancer_frames = (self.cassette_expanded || self.floating_cassette)
+            && crate::ui::dancer::is_dancer(&self.state.animation);
+        let evicted = if need_dancer_frames {
+            self.dancer.ensure_loaded(&self.state.animation)
+        } else {
+            self.dancer.unload_frames()
+        };
+        for old in evicted {
+            cx.drop_image(old, None);
+        }
+        if self.settings_open && self.settings_category == SettingsCategory::Display {
+            if let Some(old_preview) = self.dancer.ensure_preview(&self.state.animation) {
+                cx.drop_image(old_preview, None);
+            }
+        }
+        if (need_dancer_frames || (self.settings_open && crate::ui::dancer::is_dancer(&self.state.animation)))
+            && self.dancer.ground_shadow_image().is_none()
+        {
+            self.dancer.ensure_ground_shadow();
+        }
+        self.dancer.advance(motion, now, speed);
+
+        if motion == Motion::Playing
+            && (self.cassette.current_image().is_some() || self.dancer.current_image().is_some())
+        {
+            // Redraw at display refresh while playing so cassette reels and 30-frame dancer advance smoothly.
             window.request_animation_frame();
         }
     }
 
     /// Rebuilds the tape/reel overlay when the playback progress or reel angle changed.
-    fn sync_cassette_overlay(&mut self, cx: &mut Context<Self>) {
+    fn sync_cassette_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(art) = self.cassette.art.clone() else { return };
         let total = self.state.duration();
         let progress = if let Some(p) = self.seek_preview {
@@ -3643,28 +4315,54 @@ impl PlayerView {
         };
         let angle = self.cassette.reel_angle();
         let tape = self.cassette.current_tape();
-        let key = ((progress.clamp(0.0, 1.0) * 2000.0).round() as u32, (angle * 10.0).round() as u32, tape);
-        if self.cassette_overlay_key == Some(key) && self.cassette_overlay.is_some() {
-            return;
-        }
-        let img = art.overlay_image(progress, angle, tape);
-        let compact = art.overlay_compact_image(progress, angle, tape);
-        let mini = art.overlay_mini_image(progress, angle, tape);
-        if let Some(old) = self.cassette_overlay.replace(img) {
-            cx.drop_image(old, None);
-        }
-        if let Some(old) = self.cassette_overlay_compact.replace(compact) {
-            cx.drop_image(old, None);
-        }
-        if let Some(old) = self.cassette_overlay_mini.replace(mini) {
-            cx.drop_image(old, None);
-        }
+        let model = self.cassette.current_model();
+        let hub = self.cassette.current_hub();
+        let key = ((progress.clamp(0.0, 1.0) * 2000.0).round() as u32, (angle * 10.0).round() as u32, tape, model.index(), hub);
         self.cassette_overlay_key = Some(key);
+        // Only rebuild the overlay variants that are actually on screen. Each variant costs
+        // milliseconds of vector rasterisation per animation frame, and rebuilding hidden ones
+        // stole time from scrolling while music played.
+        let dancer = crate::ui::dancer::is_dancer(&self.state.animation);
+        let need_mini = !self.cassette_expanded && !self.floating_cassette;
+        let need_cassette_stage = !dancer && (self.cassette_expanded || self.floating_cassette);
+        let vp = window.viewport_size();
+        let floating_compact = self.floating_cassette
+            && crate::ui::cassette::floating_cassette_rect(vp.width.into(), vp.height.into()).w <= 360.0;
+        let need_compact = need_cassette_stage && floating_compact;
+        // Large floating cassette and the expanded cassette draw the full-resolution overlay;
+        // the compact floating overlay falls back to the full one only if compact is missing.
+        let need_full = need_cassette_stage && !floating_compact;
+
+        if need_full && (self.cassette_overlay_full_key != Some(key) || self.cassette_overlay.is_none()) {
+            let img = art.overlay_model_image(progress, angle, tape, model, hub);
+            if let Some(old) = self.cassette_overlay.replace(img) {
+                cx.drop_image(old, None);
+            }
+            self.cassette_overlay_full_key = Some(key);
+        }
+        if need_compact && (self.cassette_overlay_compact_key != Some(key) || self.cassette_overlay_compact.is_none()) {
+            let compact = art.overlay_model_compact_image(progress, angle, tape, model, hub);
+            if let Some(old) = self.cassette_overlay_compact.replace(compact) {
+                cx.drop_image(old, None);
+            }
+            self.cassette_overlay_compact_key = Some(key);
+        }
+        if need_mini && (self.cassette_overlay_mini_key != Some(key) || self.cassette_overlay_mini.is_none()) {
+            let mini = art.overlay_model_mini_image(progress, angle, tape, model, hub);
+            if let Some(old) = self.cassette_overlay_mini.replace(mini) {
+                cx.drop_image(old, None);
+            }
+            self.cassette_overlay_mini_key = Some(key);
+        }
     }
 
     /// Cassette image: far right of the now-playing row, directly above the track time.
     /// Clicking it expands the cassette to the full window width.
     fn render_cassette(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        debug_assert!(!crate::ui::dancer::stage_uses_dancer(
+            &self.state.animation,
+            crate::ui::dancer::RenderSurface::MiniList,
+        ));
         let image = self.cassette.current_mini_image()?;
         const HEIGHT_REM: f32 = 2.5;
         let overlay = self.cassette_overlay_mini.clone();
@@ -3680,7 +4378,7 @@ impl PlayerView {
                         .size_full()
                         .object_fit(gpui::ObjectFit::Contain),
                 )
-                .children(overlay.map(|ov| cassette_overlay_canvas(ov)))
+                .children(overlay.map(|ov| cassette_overlay_canvas(ov, self.cassette.current_model())))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3698,7 +4396,7 @@ impl PlayerView {
         )
     }
 
-    /// Full-width animated cassette above the seek slider. Clicking it returns to the list.
+    /// Full-width animated cassette above the seek slider. Double-clicking it returns to the list.
     /// The playing track's title and filename are written on the cassette's cream label.
     fn render_expanded_cassette(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::ui::cassette as cas;
@@ -3730,7 +4428,8 @@ impl PlayerView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .min_w_0();
+            .min_w_0()
+            .overflow_hidden();
         stage = stage.child(
             canvas(
                 move |b, window, _| {
@@ -3746,7 +4445,41 @@ impl PlayerView {
             .size_full(),
         );
 
-        if fitted.w > 0.0 {
+        if crate::ui::dancer::stage_uses_dancer(&self.state.animation, crate::ui::dancer::RenderSurface::Expanded) {
+            let layout = crate::ui::dancer::dancer_stage_layout(avail_w, avail_h);
+            let drect = layout.dancer;
+            if drect.w > 0.0 {
+                // Soft elliptical ground shadow right under the dancer's feet (behind the figure).
+                if let Some(shadow) = self.dancer.ground_shadow_image() {
+                        let sr = layout.shadow;
+                        stage = stage.child(
+                            img(shadow)
+                                .absolute()
+                                .left(px(sr.x))
+                                .top(px(sr.y))
+                                .w(px(sr.w))
+                                .h(px(sr.h))
+                                .object_fit(gpui::ObjectFit::Fill),
+                        );
+                    }
+                    if let Some(frame_img) = self.dancer.current_image() {
+                    stage = stage.child(
+                        div()
+                            .absolute()
+                            .left(px(drect.x))
+                            .top(px(drect.y))
+                            .w(px(drect.w))
+                            .h(px(drect.h))
+                            .child(
+                                img(frame_img)
+                                    .id("dancer-expanded-image")
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            ),
+                    );
+                }
+            }
+        } else if fitted.w > 0.0 {
             let mut cassette_box = div()
                 .absolute()
                 .left(px(fitted.x))
@@ -3776,7 +4509,7 @@ impl PlayerView {
                 );
             }
             if let Some(ov) = self.cassette_overlay.clone() {
-                cassette_box = cassette_box.child(cassette_overlay_canvas(ov));
+                cassette_box = cassette_box.child(cassette_overlay_canvas(ov, self.cassette.current_model()));
             }
             if let Some((line1, line2)) = label_text {
                 let ink = rgb(0x111111);
@@ -3863,16 +4596,23 @@ impl PlayerView {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.cassette_expanded = false;
-                    this.sync_window_mode();
-                    cx.notify();
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    // A single click keeps the animation open; only a double-click returns to the list
+                    // (same as the floating cassette view and Android). Esc still toggles the view.
+                    if expanded_cassette_exits_on_click(ev.click_count) {
+                        this.cassette_expanded = false;
+                        this.sync_window_mode();
+                        cx.notify();
+                    }
                 }),
             )
             .child(stage)
     }
 
     fn enter_floating_cassette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_embedded() {
+            return;
+        }
         if self.floating_cassette {
             return;
         }
@@ -3881,6 +4621,7 @@ impl PlayerView {
         self.eq_open = false;
         self.eq_preset_menu_open = false;
         self.open_font_dropdown = None;
+        self.animation_dropdown_open = false;
         self.context_menu = None;
         self.details = None;
         self.prompt = None;
@@ -3891,7 +4632,7 @@ impl PlayerView {
         self.border_applied = None;
         window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
         platform::enter_floating_cassette(
-            cas::FLOATING_ASPECT as f64,
+            floating_aspect_for(&self.state.animation),
             cas::FLOATING_DEFAULT_W,
             cas::FLOATING_MIN_W,
             cas::FLOATING_MAX_W,
@@ -3961,44 +4702,90 @@ impl PlayerView {
         let mut stage = div().relative().size_full().overflow_hidden();
 
         if fitted.w > 0.0 {
-            let mut cassette_box = div()
-                .absolute()
-                .left(px(fitted.x))
-                .top(px(fitted.y))
-                .w(px(fitted.w))
-                .h(px(fitted.h));
-
-            // Soft silhouette drop shadow behind the cassette.
-            if let Some(shadow) = self.cassette.art.as_ref().map(|a| a.shadow_image()) {
-                let pad_x = fitted.w * cas::SHADOW_PAD / cas::SRC_SIZE.0;
-                let pad_y = fitted.h * cas::SHADOW_PAD / cas::SRC_SIZE.1;
-                cassette_box = cassette_box.child(
-                    img(shadow)
-                        .absolute()
-                        .left(px(-pad_x))
-                        .top(px(-pad_y))
-                        .w(px(fitted.w + 2.0 * pad_x))
-                        .h(px(fitted.h + 2.0 * pad_y))
-                        .object_fit(gpui::ObjectFit::Fill),
-                );
-            }
-            if let Some(image) = image {
-                cassette_box = cassette_box.child(
-                    img(image)
-                        .id("cassette-floating-image")
-                        .size_full()
-                        .object_fit(gpui::ObjectFit::Fill),
-                );
-            }
-            let floating_ov = if use_compact {
-                self.cassette_overlay_compact.clone().or_else(|| self.cassette_overlay.clone())
+            let use_dancer = crate::ui::dancer::stage_uses_dancer(
+                &self.state.animation,
+                crate::ui::dancer::RenderSurface::Floating,
+            );
+            // Dancers use the whole transparent window: the figure stands above the seek slider
+            // and the transport pill sits underneath it. The cassette keeps its own body rect.
+            let dancer_layout = crate::ui::dancer::floating_dancer_layout(win_w, win_h);
+            let mut cassette_box = if use_dancer {
+                div().absolute().left_0().top_0().w(px(win_w)).h(px(win_h))
             } else {
-                self.cassette_overlay.clone()
+                div()
+                    .absolute()
+                    .left(px(fitted.x))
+                    .top(px(fitted.y))
+                    .w(px(fitted.w))
+                    .h(px(fitted.h))
             };
-            if let Some(ov) = floating_ov {
-                cassette_box = cassette_box.child(cassette_overlay_canvas(ov));
+
+            if use_dancer {
+                let drect = dancer_layout.dancer;
+                if drect.w > 0.0 {
+                    if let Some(shadow) = self.dancer.ground_shadow_image() {
+                        let sh = dancer_layout.shadow;
+                        cassette_box = cassette_box.child(
+                            img(shadow)
+                                .absolute()
+                                .left(px(sh.x))
+                                .top(px(sh.y))
+                                .w(px(sh.w))
+                                .h(px(sh.h))
+                                .object_fit(gpui::ObjectFit::Fill),
+                        );
+                    }
+                    if let Some(frame_img) = self.dancer.current_image() {
+                        cassette_box = cassette_box.child(
+                            div()
+                                .absolute()
+                                .left(px(drect.x))
+                                .top(px(drect.y))
+                                .w(px(drect.w))
+                                .h(px(drect.h))
+                                .child(
+                                    img(frame_img)
+                                        .id("dancer-floating-image")
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                ),
+                        );
+                    }
+                }
+            } else {
+                // Soft silhouette drop shadow behind the cassette.
+                if let Some(shadow) = self.cassette.art.as_ref().map(|a| a.shadow_image()) {
+                    let pad_x = fitted.w * cas::SHADOW_PAD / cas::SRC_SIZE.0;
+                    let pad_y = fitted.h * cas::SHADOW_PAD / cas::SRC_SIZE.1;
+                    cassette_box = cassette_box.child(
+                        img(shadow)
+                            .absolute()
+                            .left(px(-pad_x))
+                            .top(px(-pad_y))
+                            .w(px(fitted.w + 2.0 * pad_x))
+                            .h(px(fitted.h + 2.0 * pad_y))
+                            .object_fit(gpui::ObjectFit::Fill),
+                    );
+                }
+                if let Some(image) = image {
+                    cassette_box = cassette_box.child(
+                        img(image)
+                            .id("cassette-floating-image")
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Fill),
+                    );
+                }
+                let floating_ov = if use_compact {
+                    self.cassette_overlay_compact.clone().or_else(|| self.cassette_overlay.clone())
+                } else {
+                    self.cassette_overlay.clone()
+                };
+                if let Some(ov) = floating_ov {
+                    cassette_box = cassette_box.child(cassette_overlay_canvas(ov, self.cassette.current_model()));
+                }
             }
             // Cover art thumbnail + 2-line label text on the cream band.
+            if !use_dancer {
             if let Some((line1, line2)) = label_text {
                 let ink = rgb(0x111111);
                 let has_cover = label_cover.is_some();
@@ -4053,13 +4840,20 @@ impl PlayerView {
                 }
             }
 
+            }
+
             // Red-line zone: proportional track seek slider on the lower coloured label band.
-            let sr = cas::floating_seek_rect(fitted);
+            let sr = if use_dancer { dancer_layout.seek } else { cas::floating_seek_rect(fitted) };
             let frac = seek_fraction.clamp(0.0, 1.0);
             let (track_h, thumb_px) = cas::floating_seek_metrics(fitted.h);
             let seek_bounds = self.seek_bounds.clone();
-            let seek_ink = rgb(0x1E1B2E);
+            let seek_ink = if use_dancer { rgb(0xF5F7FA) } else { rgb(0x1E1B2E) };
             let seek_bar = div()
+                .when(use_dancer, |d| {
+                    d.px(px(6.0))
+                        .rounded_full()
+                        .bg(gpui::Rgba { r: 0.08, g: 0.09, b: 0.12, a: 0.72 })
+                })
                 .id("floating-seek")
                 .absolute()
                 .left(px(sr.x))
@@ -4126,12 +4920,23 @@ impl PlayerView {
 
             // Blue-line zone: proportional transport controls on the upper ribbed bottom trapezoid
             // (no volume slider). Adaptive contrast for all 8 cassette shell colours.
-            let tr = cas::floating_transport_rect(fitted);
+            let tr = if use_dancer { dancer_layout.transport } else { cas::floating_transport_rect(fitted) };
             let pal = cas::floating_controls_palette(self.cassette.current_shell());
-            let icon_color = rgb(pal.icon_rgb);
-            let active_color = rgb(pal.active_rgb);
-            let pill_bg = gpui::Rgba { r: pal.pill_rgba.0, g: pal.pill_rgba.1, b: pal.pill_rgba.2, a: pal.pill_rgba.3 };
-            let hover_bg = gpui::Rgba { r: pal.hover_rgba.0, g: pal.hover_rgba.1, b: pal.hover_rgba.2, a: pal.hover_rgba.3 };
+            let (icon_color, active_color, pill_bg, hover_bg) = if use_dancer {
+                (
+                    rgb(0xF5F7FA),
+                    rgb(0x60A5FA),
+                    gpui::Rgba { r: 0.08, g: 0.09, b: 0.12, a: 0.78 },
+                    gpui::Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.18 },
+                )
+            } else {
+                (
+                    rgb(pal.icon_rgb),
+                    rgb(pal.active_rgb),
+                    gpui::Rgba { r: pal.pill_rgba.0, g: pal.pill_rgba.1, b: pal.pill_rgba.2, a: pal.pill_rgba.3 },
+                    gpui::Rgba { r: pal.hover_rgba.0, g: pal.hover_rgba.1, b: pal.hover_rgba.2, a: pal.hover_rgba.3 },
+                )
+            };
             let cas::FloatingTransportMetrics { btn_w, btn_h, icon_sz, play_sz, pill_r, btn_r, dot_w, dot_h } =
                 cas::floating_transport_metrics(tr.w, tr.h);
 
@@ -4251,7 +5056,15 @@ impl PlayerView {
 
 
 /// Paints the tape/reel overlay crop over a cassette image that fills its parent.
-fn cassette_overlay_canvas(overlay: std::sync::Arc<gpui::RenderImage>) -> impl IntoElement {
+/// Floating window aspect ratio: portrait 1:2 while a dancer is shown, landscape for the cassette.
+fn floating_aspect_for(animation: &str) -> f64 {
+    if crate::ui::dancer::stage_uses_dancer(animation, crate::ui::dancer::RenderSurface::Floating) {
+        crate::ui::dancer::FLOATING_DANCER_ASPECT as f64
+    } else {
+        crate::ui::cassette::FLOATING_ASPECT as f64
+    }
+}
+fn cassette_overlay_canvas(overlay: std::sync::Arc<gpui::RenderImage>, model: crate::ui::cassette::CassetteModel) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -4261,7 +5074,7 @@ fn cassette_overlay_canvas(overlay: std::sync::Arc<gpui::RenderImage>) -> impl I
             if fitted.w <= 0.0 || fitted.h <= 0.0 {
                 return;
             }
-            let (ox0, oy0, ox1, oy1) = crate::ui::cassette::OVERLAY_SRC;
+            let (ox0, oy0, ox1, oy1) = crate::ui::cassette::overlay_src_for(model);
             let sx = fitted.w / crate::ui::cassette::SRC_SIZE.0;
             let sy = fitted.h / crate::ui::cassette::SRC_SIZE.1;
             let ob = Bounds {
@@ -4286,66 +5099,74 @@ impl Render for PlayerView {
             self.focused_once = true;
             window.focus(&self.focus, cx);
         }
-        if !self.icon_applied {
-            // GPUI does not apply the exe's embedded icon to the window; set it explicitly.
-            platform::set_window_icon();
-            platform::init_media_controls();
-            self.icon_applied = platform::main_window_ready();
+        if self.is_embedded() {
+            if !self.embed_attached {
+                if let Some(parent) = self.embed.parent_hwnd {
+                    self.embed_attached = platform::reparent_into_container(parent);
+                }
+            }
+        } else {
+            if !self.icon_applied {
+                // GPUI does not apply the exe's embedded icon to the window; set it explicitly.
+                platform::set_window_icon();
+                platform::init_media_controls();
+                self.icon_applied = platform::main_window_ready();
+                if self.icon_applied {
+                    if self.state.always_on_top {
+                        // Restore the saved "Pin to top" state once the main window exists.
+                        platform::set_always_on_top(true);
+                    }
+                    use crate::state::settings::WindowMode;
+                    match self.state.window_mode {
+                        WindowMode::Normal => {
+                            if let Some(r) = self.state.window_rect {
+                                platform::restore_normal_window_rect(r);
+                            }
+                        }
+                        WindowMode::ExpandedCassette => {
+                            if let Some(r) = self.state.window_rect {
+                                platform::restore_normal_window_rect(r);
+                            }
+                            self.cassette_expanded = true;
+                            self.cassette_area_bounds.set(Bounds::default());
+                        }
+                        WindowMode::FloatingCassette => {
+                            use crate::ui::cassette as cas;
+                            self.persist_window_session();
+                            self.floating_cassette = true;
+                            self.sync_window_mode();
+                            self.border_applied = None;
+                            window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                            platform::restore_floating_cassette(
+                                floating_aspect_for(&self.state.animation),
+                                cas::FLOATING_DEFAULT_W,
+                                cas::FLOATING_MIN_W,
+                                cas::FLOATING_MAX_W,
+                                self.state.floating_rect,
+                                self.state.window_rect,
+                            );
+                        }
+                    }
+                }
+            }
             if self.icon_applied {
-                if self.state.always_on_top {
-                    // Restore the saved "Pin to top" state once the main window exists.
-                    platform::set_always_on_top(true);
+                // Follows theme changes (Settings -> Display) and live system theme changes.
+                if self.state.theme == "System" {
+                    self.theme = Theme::resolve("System");
                 }
-                use crate::state::settings::WindowMode;
-                match self.state.window_mode {
-                    WindowMode::Normal => {
-                        if let Some(r) = self.state.window_rect {
-                            platform::restore_normal_window_rect(r);
-                        }
-                    }
-                    WindowMode::ExpandedCassette => {
-                        if let Some(r) = self.state.window_rect {
-                            platform::restore_normal_window_rect(r);
-                        }
-                        self.cassette_expanded = true;
-                        self.cassette_area_bounds.set(Bounds::default());
-                    }
-                    WindowMode::FloatingCassette => {
-                        use crate::ui::cassette as cas;
-                        self.persist_window_session();
-        self.floating_cassette = true;
-        self.sync_window_mode();
-                        self.border_applied = None;
-                        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
-                        platform::restore_floating_cassette(
-                            cas::FLOATING_ASPECT as f64,
-                            cas::FLOATING_DEFAULT_W,
-                            cas::FLOATING_MIN_W,
-                            cas::FLOATING_MAX_W,
-                            self.state.floating_rect,
-                            self.state.window_rect,
-                        );
-                    }
+                if !self.floating_cassette {
+                    self.sync_window_border();
                 }
             }
+            self.sync_platform_media();
         }
-        if self.icon_applied {
-            // Follows theme changes (Settings -> Display) and live system theme changes.
-            if self.state.theme == "System" {
-                self.theme = Theme::resolve("System");
-            }
-            if !self.floating_cassette {
-                self.sync_window_border();
-            }
-        }
-        self.sync_platform_media();
         self.sync_now_playing_tags(cx);
         self.sync_cassette(window, cx);
         let zoom = fonts::clamp_zoom(self.state.ui_zoom);
         if window.rem_size() != px(16. * zoom) {
             window.set_rem_size(px(16. * zoom));
         }
-        let eng_family = fonts::resolve_english_family(&self.state.font_family);
+        let eng_family = self.effective_english_font();
         let fa_family = fonts::resolve_persian_family(&self.state.persian_font_family);
         let mut ui_font = gpui::font(eng_family.clone());
         ui_font.fallbacks = Some(gpui::FontFallbacks::from_fonts(fonts::fallbacks_for(&eng_family, &fa_family)));
@@ -4416,6 +5237,11 @@ impl Render for PlayerView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    if this.dragging.is_some() || std::mem::take(&mut this.slider_release_pending) {
+                        // Ends a slider drag that started inside an occluding panel (EQ): keep the
+                        // release from reaching click handlers underneath, e.g. a file row.
+                        cx.stop_propagation();
+                    }
                     if this.scroll_drag.take().is_some() {
                         cx.notify();
                     } else if let Some(s) = this.dragging.take() {
@@ -4424,7 +5250,7 @@ impl Render for PlayerView {
                     }
                 }),
             )
-            .child(self.render_titlebar(window, cx))
+            .when(!self.is_embedded(), |s| s.child(self.render_titlebar(window, cx)))
             .child(
                 div()
                     .relative()
@@ -4668,7 +5494,7 @@ impl Render for PlayerView {
                                 self.state
                                     .notice()
                                     .map(str::to_string)
-                                    .unwrap_or_else(|| self.state.current_file_info()),
+                                    .unwrap_or_else(|| self.cached_current_file_info()),
                             ),
                     ),
             ))
@@ -4678,6 +5504,7 @@ impl Render for PlayerView {
             )
             .when_some(self.context_menu.as_ref(), |s, _| s.child(self.render_context_menu(window, cx)))
             .when(self.prompt.is_some(), |s| s.child(self.render_prompt(cx)))
+            .child(self.scroll_drag_tracker(cx))
             .into_any_element()
     }
 }
@@ -4685,5 +5512,29 @@ impl Render for PlayerView {
 impl Drop for PlayerView {
     fn drop(&mut self) {
         self.persist_window_session();
+    }
+}
+
+
+/// Whether a left click on the expanded cassette/animation view returns to the track list:
+/// only the second (or later) press of a double-click does; a single click does nothing.
+fn expanded_cassette_exits_on_click(click_count: usize) -> bool {
+    click_count >= 2
+}
+
+#[cfg(test)]
+mod expanded_cassette_exit_tests {
+    use super::expanded_cassette_exits_on_click;
+
+    #[test]
+    fn single_click_keeps_expanded_view_open() {
+        assert!(!expanded_cassette_exits_on_click(0));
+        assert!(!expanded_cassette_exits_on_click(1));
+    }
+
+    #[test]
+    fn double_click_returns_to_track_list() {
+        assert!(expanded_cassette_exits_on_click(2));
+        assert!(expanded_cassette_exits_on_click(3));
     }
 }

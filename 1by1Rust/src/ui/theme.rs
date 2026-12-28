@@ -114,6 +114,53 @@ impl Theme {
             named => theme_entry(named).theme.unwrap_or_else(Self::dark),
         }
     }
+
+    /// Derives a Visual Studio-integrated palette from VSColorTheme hex colors.
+    /// Automatically detects light vs dark mode from the background luminance.
+    pub fn from_vs_theme(bg_hex: &str, fg_hex: &str, accent_hex: &str) -> Self {
+        let bg_u32 = parse_hex_color(bg_hex).unwrap_or(0x252526);
+        let fg_u32 = parse_hex_color(fg_hex).unwrap_or(0xF1F1F1);
+        let accent_u32 = parse_hex_color(accent_hex).unwrap_or(0x007ACC);
+        let is_dark = relative_luminance(bg_u32) < 0.5;
+        let subtle_u32 = blend_rgb(bg_u32, fg_u32, if is_dark { 0.22 } else { 0.20 });
+        let hover_u32 = blend_rgb(bg_u32, fg_u32, if is_dark { 0.11 } else { 0.08 });
+        Self {
+            bg: rgb(bg_u32),
+            fg: rgb(fg_u32),
+            subtle: rgb(subtle_u32),
+            hover: rgb(hover_u32),
+            accent: rgb(accent_u32),
+        }
+    }
+}
+
+pub fn parse_hex_color(hex: &str) -> Option<u32> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 7 || !trimmed.starts_with('#') {
+        return None;
+    }
+    u32::from_str_radix(&trimmed[1..], 16).ok()
+}
+
+pub fn blend_rgb(a: u32, b: u32, t: f64) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xFF) as f64;
+    let ag = ((a >> 8) & 0xFF) as f64;
+    let ab = (a & 0xFF) as f64;
+    let br = ((b >> 16) & 0xFF) as f64;
+    let bg = ((b >> 8) & 0xFF) as f64;
+    let bb = (b & 0xFF) as f64;
+    let r = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
+    let g = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
+    let bl = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | bl
+}
+
+fn relative_luminance(rgb_val: u32) -> f64 {
+    let r = ((rgb_val >> 16) & 0xFF) as f64;
+    let g = ((rgb_val >> 8) & 0xFF) as f64;
+    let b = (rgb_val & 0xFF) as f64;
+    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
 }
 
 /// Reads the Windows "AppsUseLightTheme" setting (same as WinTheme.IsDark in the C# player).
@@ -222,5 +269,41 @@ mod tests {
         assert_eq!(sanitize_theme_name(""), "System");
         assert_eq!(canonical_theme_name("Nope"), None);
         assert_eq!(hex(Theme::resolve("Blue").bg), hex(Theme::resolve("System").bg));
+    }
+}
+
+#[cfg(test)]
+mod vs_theme_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_color_validates_six_digit_hex() {
+        assert_eq!(parse_hex_color("#007ACC"), Some(0x007ACC));
+        assert_eq!(parse_hex_color(" #ff00aa "), Some(0xFF00AA));
+        assert_eq!(parse_hex_color("007ACC"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#GGGGGG"), None);
+    }
+
+    #[test]
+    fn from_vs_theme_derives_dark_and_light_palettes() {
+        let dark = Theme::from_vs_theme("#252526", "#F1F1F1", "#007ACC");
+        assert_eq!(dark.bg, rgb(0x252526));
+        assert_eq!(dark.fg, rgb(0xF1F1F1));
+        assert_eq!(dark.accent, rgb(0x007ACC));
+        assert!(dark.hover.r > dark.bg.r);
+        assert!(dark.subtle.r > dark.hover.r);
+
+        let light = Theme::from_vs_theme("#F5F5F5", "#1E1E1E", "#005A9E");
+        assert_eq!(light.bg, rgb(0xF5F5F5));
+        assert_eq!(light.fg, rgb(0x1E1E1E));
+        assert_eq!(light.accent, rgb(0x005A9E));
+        assert!(light.hover.r < light.bg.r);
+        assert!(light.subtle.r < light.hover.r);
+
+        let fallback = Theme::from_vs_theme("invalid", "", "nope");
+        assert_eq!(fallback.bg, rgb(0x252526));
+        assert_eq!(fallback.fg, rgb(0xF1F1F1));
+        assert_eq!(fallback.accent, rgb(0x007ACC));
     }
 }

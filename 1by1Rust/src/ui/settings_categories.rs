@@ -11,13 +11,34 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    /// Sidebar order.
+    /// Sidebar order (standalone).
     pub const ALL: [SettingsCategory; 4] = [
         SettingsCategory::Display,
         SettingsCategory::Font,
         SettingsCategory::AudioMidi,
         SettingsCategory::Integration,
     ];
+
+    /// Sidebar order when embedded in Visual Studio (OS shell Integration tab is omitted).
+    pub const EMBEDDED: [SettingsCategory; 3] = [
+        SettingsCategory::Display,
+        SettingsCategory::Font,
+        SettingsCategory::AudioMidi,
+    ];
+
+    /// Visible categories for the current launch mode.
+    pub fn visible(embedded: bool) -> &'static [SettingsCategory] {
+        if embedded { &Self::EMBEDDED } else { &Self::ALL }
+    }
+
+    /// Ensures the active category is valid for the current launch mode, falling back to Display.
+    pub fn normalize(self, embedded: bool) -> SettingsCategory {
+        if embedded && self == SettingsCategory::Integration {
+            SettingsCategory::Display
+        } else {
+            self
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -68,5 +89,16 @@ mod tests {
             assert!(crate::ui::assets::ICONS.iter().any(|(p, _)| *p == c.icon()), "{:?} icon missing", c);
         }
         assert_eq!(SettingsCategory::AudioMidi.title(), "Audio & MIDI");
+    }
+
+    #[test]
+    fn embedded_mode_hides_integration_and_normalizes_to_display() {
+        assert_eq!(SettingsCategory::visible(false), &SettingsCategory::ALL);
+        assert_eq!(SettingsCategory::visible(true), &SettingsCategory::EMBEDDED);
+        assert!(!SettingsCategory::visible(true).contains(&SettingsCategory::Integration));
+        assert_eq!(SettingsCategory::Integration.normalize(true), SettingsCategory::Display);
+        assert_eq!(SettingsCategory::Integration.normalize(false), SettingsCategory::Integration);
+        assert_eq!(SettingsCategory::Font.normalize(true), SettingsCategory::Font);
+        assert_eq!(SettingsCategory::AudioMidi.normalize(true), SettingsCategory::AudioMidi);
     }
 }

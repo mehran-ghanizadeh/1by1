@@ -15,3 +15,28 @@ local.properties
 # OS
 .DS_Store
 Thumbs.db
+
+# Visual Studio extension (VSIX)
+vsix/**/bin/
+vsix/**/obj/
+vsix/**/.vs/
+vsix/**/packages/
+vsix/**/App/*.exe
+*.vsix
+!**/OneByOne.Vsix/
+!**/OneByOne.Vsix/**
+# (the negation above also re-includes build output, so exclude it again)
+**/OneByOne.Vsix/bin/
+**/OneByOne.Vsix/obj/
+**/OneByOne.Vsix/.vs/
+**/OneByOne.Vsix/packages/
+**/OneByOne.Vsix/App/
+*.exe
+*.dll
+*.pdb
+*.user
+
+# Local backups
+.bak*/
+.backup*/
+*.bak

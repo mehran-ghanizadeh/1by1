@@ -114,6 +114,57 @@ pub struct Settings {
     /// (50..=200, 100 = default).
     #[serde(default = "default_list_item_height_pct")]
     pub list_item_height_pct: u16,
+    /// Width of the category sidebar on the Settings page, in rem (so it scales with UI zoom).
+    #[serde(default = "default_settings_sidebar_width")]
+    pub settings_sidebar_width: f32,
+    /// Player animation selection ("cassette" or one of the 9 embedded dancer IDs).
+    #[serde(default = "default_animation")]
+    pub animation: String,
+}
+
+/// Default Settings sidebar width in rem (the fixed width used before it became resizable).
+pub const SETTINGS_SIDEBAR_WIDTH_DEFAULT: f32 = 8.25;
+/// Smallest Settings sidebar width in rem (7.5 rem = 120 px at 100 % zoom).
+pub const SETTINGS_SIDEBAR_WIDTH_MIN: f32 = 7.5;
+/// Largest Settings sidebar width in rem (22.5 rem = 360 px at 100 % zoom).
+pub const SETTINGS_SIDEBAR_WIDTH_MAX: f32 = 22.5;
+/// Largest share of the Settings body width the sidebar may take.
+pub const SETTINGS_SIDEBAR_MAX_FRACTION: f32 = 0.45;
+/// Width of the draggable divider strip between the Settings sidebar and the content pane, in rem.
+pub const SETTINGS_SIDEBAR_DIVIDER_REM: f32 = 0.5;
+/// Width the Settings content pane always keeps, in rem.
+pub const SETTINGS_CONTENT_MIN_REM: f32 = 8.0;
+
+fn default_settings_sidebar_width() -> f32 {
+    SETTINGS_SIDEBAR_WIDTH_DEFAULT
+}
+
+/// Clamps a stored Settings sidebar width (rem) into the absolute min..=max range.
+/// Non-finite values fall back to the default width.
+pub fn clamp_settings_sidebar_width(width_rem: f32) -> f32 {
+    if !width_rem.is_finite() {
+        return SETTINGS_SIDEBAR_WIDTH_DEFAULT;
+    }
+    width_rem.clamp(SETTINGS_SIDEBAR_WIDTH_MIN, SETTINGS_SIDEBAR_WIDTH_MAX)
+}
+
+/// Settings sidebar width (rem) actually shown for a stored width, given the Settings body width
+/// (sidebar + divider + content pane) in rem. Besides the absolute bounds, the sidebar never takes
+/// more than 45 % of the body and always leaves the content pane at least
+/// SETTINGS_CONTENT_MIN_REM, so neither pane can collapse. On a very narrow body the minimum is
+/// relaxed rather than letting the content overflow.
+pub fn effective_settings_sidebar_width(width_rem: f32, body_width_rem: f32) -> f32 {
+    let width = clamp_settings_sidebar_width(width_rem);
+    if !body_width_rem.is_finite() || body_width_rem <= 0.0 {
+        return width;
+    }
+    let room = body_width_rem - SETTINGS_SIDEBAR_DIVIDER_REM;
+    let mut max = SETTINGS_SIDEBAR_WIDTH_MAX
+        .min(body_width_rem * SETTINGS_SIDEBAR_MAX_FRACTION)
+        .min(room - SETTINGS_CONTENT_MIN_REM);
+    max = max.max(0.0);
+    let min = SETTINGS_SIDEBAR_WIDTH_MIN.min(max);
+    width.clamp(min, max)
 }
 
 /// Default list row height percentage.
@@ -141,6 +192,10 @@ pub fn list_row_height_rem(pct: u16) -> f32 {
 
 fn default_cassette_shell() -> String {
     "Random".into()
+}
+
+fn default_animation() -> String {
+    crate::ui::dancer::CASSETTE_ID.into()
 }
 
 impl Default for Settings {
@@ -178,6 +233,8 @@ impl Default for Settings {
             last_track: String::new(),
             last_position_ms: 0,
             list_item_height_pct: default_list_item_height_pct(),
+            settings_sidebar_width: default_settings_sidebar_width(),
+            animation: default_animation(),
         }
     }
 }
@@ -225,6 +282,8 @@ impl Settings {
         self.theme = crate::ui::theme::sanitize_theme_name(&self.theme).to_string();
         self.window_mode = WindowMode::sanitize_setting(&self.window_mode).to_string();
         self.list_item_height_pct = clamp_list_item_height_pct(self.list_item_height_pct);
+        self.settings_sidebar_width = clamp_settings_sidebar_width(self.settings_sidebar_width);
+        self.animation = crate::ui::dancer::sanitize_animation(&self.animation).to_string();
         if self.window_width.is_some_and(|w| w <= 0) || self.window_height.is_some_and(|h| h <= 0) {
             self.window_x = None;
             self.window_y = None;
@@ -597,5 +656,71 @@ mod list_item_height_tests {
         // Out-of-range values are clamped before scaling.
         assert!((list_row_height_rem(10) - 0.75).abs() < 1e-6);
         assert!((list_row_height_rem(1000) - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn settings_sidebar_width_is_clamped() {
+        assert_eq!(clamp_settings_sidebar_width(1.0), SETTINGS_SIDEBAR_WIDTH_MIN);
+        assert_eq!(clamp_settings_sidebar_width(7.5), 7.5);
+        assert_eq!(clamp_settings_sidebar_width(8.25), 8.25);
+        assert_eq!(clamp_settings_sidebar_width(22.5), 22.5);
+        assert_eq!(clamp_settings_sidebar_width(100.0), SETTINGS_SIDEBAR_WIDTH_MAX);
+        assert_eq!(clamp_settings_sidebar_width(-4.0), SETTINGS_SIDEBAR_WIDTH_MIN);
+        assert_eq!(clamp_settings_sidebar_width(f32::NAN), SETTINGS_SIDEBAR_WIDTH_DEFAULT);
+        assert_eq!(clamp_settings_sidebar_width(f32::INFINITY), SETTINGS_SIDEBAR_WIDTH_DEFAULT);
+    }
+
+    #[test]
+    fn settings_sidebar_width_respects_body_width() {
+        // Wide body: absolute bounds apply.
+        assert_eq!(effective_settings_sidebar_width(8.25, 80.0), 8.25);
+        assert_eq!(effective_settings_sidebar_width(30.0, 80.0), SETTINGS_SIDEBAR_WIDTH_MAX);
+        assert_eq!(effective_settings_sidebar_width(2.0, 80.0), SETTINGS_SIDEBAR_WIDTH_MIN);
+        // Medium body: at most 45 % of the body.
+        let w = effective_settings_sidebar_width(22.5, 40.0);
+        assert!((w - 18.0).abs() < 1e-4, "{w}");
+        // Narrow body: content keeps at least SETTINGS_CONTENT_MIN_REM.
+        let w = effective_settings_sidebar_width(22.5, 16.0);
+        assert!(w <= 16.0 - SETTINGS_SIDEBAR_DIVIDER_REM - SETTINGS_CONTENT_MIN_REM + 1e-4, "{w}");
+        // Very narrow body: sidebar shrinks below its normal minimum instead of overflowing.
+        let w = effective_settings_sidebar_width(8.25, 10.0);
+        assert!(w >= 0.0 && w + SETTINGS_SIDEBAR_DIVIDER_REM + SETTINGS_CONTENT_MIN_REM <= 10.0 + 1e-4, "{w}");
+        // Not measured yet (first frame): stored width, absolutely clamped.
+        assert_eq!(effective_settings_sidebar_width(12.0, 0.0), 12.0);
+    }
+
+    #[test]
+    fn settings_sidebar_width_round_trips_and_old_files_default() {
+        let s = Settings { settings_sidebar_width: 14.5, ..Settings::default() };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""settings_sidebar_width":14.5"#));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.settings_sidebar_width, 14.5);
+        // Files written before the sidebar was resizable have no key: default width.
+        let old: Settings = serde_json::from_str(r#"{ "volume": 0.5, "ui_zoom": 1.2 }"#).unwrap();
+        assert_eq!(old.settings_sidebar_width, SETTINGS_SIDEBAR_WIDTH_DEFAULT);
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.settings_sidebar_width, SETTINGS_SIDEBAR_WIDTH_DEFAULT);
+        assert_eq!(Settings::default().settings_sidebar_width, SETTINGS_SIDEBAR_WIDTH_DEFAULT);
+        // Out-of-range stored values are sanitized on load.
+        let wild: Settings = serde_json::from_str::<Settings>(r#"{ "settings_sidebar_width": 500 }"#).unwrap().sanitized();
+        assert_eq!(wild.settings_sidebar_width, SETTINGS_SIDEBAR_WIDTH_MAX);
+        let tiny: Settings = serde_json::from_str::<Settings>(r#"{ "settings_sidebar_width": 0.5 }"#).unwrap().sanitized();
+        assert_eq!(tiny.settings_sidebar_width, SETTINGS_SIDEBAR_WIDTH_MIN);
+    }
+
+    #[test]
+    fn animation_setting_round_trips_and_old_files_default_to_cassette() {
+        let s = Settings { animation: "tyris_flare".into(), ..Settings::default() };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""animation":"tyris_flare""#));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.animation, "tyris_flare");
+        // Older settings.json without the animation key defaults to "cassette".
+        let old: Settings = serde_json::from_str(r#"{ "volume": 0.5, "theme": "Dark" }"#).unwrap();
+        assert_eq!(old.animation, "cassette");
+        // Invalid animation names sanitize safely to "cassette".
+        let bad: Settings = serde_json::from_str::<Settings>(r#"{ "animation": "nonexistent" }"#).unwrap().sanitized();
+        assert_eq!(bad.animation, "cassette");
     }
 }

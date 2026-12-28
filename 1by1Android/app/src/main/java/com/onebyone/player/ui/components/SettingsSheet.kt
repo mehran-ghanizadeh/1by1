@@ -1,5 +1,6 @@
 package com.onebyone.player.ui.components
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -36,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,6 +49,8 @@ import com.onebyone.player.model.ListItemHeight
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.ui.theme.LocalOneByOnePalette
 import com.onebyone.player.ui.theme.OneByOneFonts
+import com.onebyone.player.ui.dancer.DancerCatalog
+import com.onebyone.player.ui.dancer.rememberDancerPreview
 import com.onebyone.player.ui.theme.OneByOneThemes
 import kotlin.math.roundToInt
 
@@ -68,6 +73,7 @@ fun SettingsSheet(
     onRequestStoragePermission: () -> Unit,
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
+    onSelectDancer: (String) -> Unit = {},
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -184,6 +190,7 @@ fun SettingsSheet(
                     onSelectTheme = onSelectTheme,
                     onUiScaleChange = onUiScaleChange,
                     onListItemHeightChange = onListItemHeightChange,
+                    onSelectDancer = onSelectDancer,
                     onSelectNotificationArtwork = onSelectNotificationArtwork,
                     onToggleLockscreenCassette = onToggleLockscreenCassette,
                     onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
@@ -217,6 +224,7 @@ private fun DisplaySection(
     onSelectTheme: (String) -> Unit,
     onUiScaleChange: (Float) -> Unit,
     onListItemHeightChange: (Int) -> Unit = {},
+    onSelectDancer: (String) -> Unit = {},
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -273,6 +281,12 @@ private fun DisplaySection(
             )
         }
     }
+
+    Spacer(Modifier.height(8.dp))
+    DancerDropdownRow(
+        selectedId = settings.dancerId,
+        onSelect = onSelectDancer,
+    )
 
     Spacer(Modifier.height(8.dp))
     SectionLabel("Notification artwork")
@@ -363,6 +377,8 @@ private fun FontDropdownRow(
     var expanded by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         SectionLabel(label)
+        // Popup overlay (same DropdownMenu pattern as the Colour themes dropdown): opening it floats
+        // over the settings content and never pushes the items below downward.
         Box {
             Row(
                 modifier = Modifier
@@ -377,22 +393,20 @@ private fun FontDropdownRow(
                 Text(selected, color = palette.fg, fontSize = 12.5.sp, modifier = Modifier.weight(1f), maxLines = 1)
                 WinIcon(WinIcons.ChevronDown, palette.fg, 12.dp)
             }
-        }
-        if (expanded) {
-            Column(
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
                     .background(palette.bg)
-                    .border(1.dp, palette.subtle, RoundedCornerShape(6.dp))
-                    .padding(4.dp),
+                    .widthIn(min = 220.dp),
             ) {
                 options.forEach { opt ->
                     val sel = opt == selected
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(26.dp)
+                            .height(30.dp)
+                            .padding(horizontal = 4.dp)
                             .clip(RoundedCornerShape(4.dp))
                             .then(if (sel) Modifier.background(palette.accent.copy(alpha = 0.18f)) else Modifier)
                             .flatClickable {
@@ -407,7 +421,17 @@ private fun FontDropdownRow(
                             Modifier.size(8.dp).clip(CircleShape)
                                 .then(if (sel) Modifier.background(palette.accent) else Modifier),
                         )
-                        Text(opt, color = if (sel) palette.accent else palette.fg, fontSize = 12.5.sp, fontFamily = OneByOneFonts.fontFamilyFor(opt), maxLines = 1)
+                        Text(
+                            opt,
+                            color = if (sel) palette.accent else palette.fg,
+                            fontSize = 12.5.sp,
+                            fontFamily = OneByOneFonts.fontFamilyFor(opt),
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(Modifier.width(14.dp), contentAlignment = Alignment.Center) {
+                            if (sel) Text("✓", color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -589,6 +613,131 @@ private fun ThemeSwatchDot(p: com.onebyone.player.ui.theme.OneByOnePalette) {
             .background(p.bg)
             .border(1.5.dp, p.accent, CircleShape),
     )
+}
+
+/**
+ * Settings -> Display: Animation / Dancer popup dropdown with a small preview underneath
+ * when a dancer is selected. Uses DropdownMenu so it floats over the content without pushing
+ * items below downward.
+ */
+@Composable
+private fun DancerDropdownRow(
+    selectedId: String,
+    onSelect: (String) -> Unit,
+) {
+    val palette = LocalOneByOnePalette.current
+    val safeId = DancerCatalog.sanitize(selectedId)
+    val selectedOption = DancerCatalog.optionFor(safeId)
+    var expanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Animation",
+                color = palette.fg.copy(alpha = 0.7f),
+                fontSize = 12.5.sp,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Box(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(min = 150.dp)
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .border(1.dp, if (expanded) palette.accent else palette.subtle, RoundedCornerShape(4.dp))
+                        .flatClickable { expanded = !expanded }
+                        .padding(start = 8.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = selectedOption.displayName,
+                        color = palette.fg,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    WinIcon(WinIcons.ChevronDown, palette.fg, 12.dp)
+                }
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false },
+                    modifier = Modifier
+                        .background(palette.bg)
+                        .widthIn(min = 220.dp),
+                ) {
+                    DancerCatalog.OPTIONS.forEach { option ->
+                        val isSelected = option.id == safeId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(30.dp)
+                                .padding(horizontal = 4.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .then(if (isSelected) Modifier.background(palette.accent.copy(alpha = 0.18f)) else Modifier)
+                                .flatClickable {
+                                    expanded = false
+                                    onSelect(option.id)
+                                }
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = option.displayName,
+                                color = if (isSelected) palette.accent else palette.fg,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Box(Modifier.width(14.dp), contentAlignment = Alignment.Center) {
+                                if (isSelected) Text("\u2713", color = palette.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (DancerCatalog.isDancer(safeId)) {
+            val preview = rememberDancerPreview(safeId)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 96.dp, height = 80.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.fg.copy(alpha = 0.04f))
+                        .border(1.dp, palette.subtle, RoundedCornerShape(6.dp))
+                        .padding(4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (preview != null) {
+                        Image(
+                            bitmap = preview,
+                            contentDescription = selectedOption.displayName,
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.High,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -791,3 +940,4 @@ private fun ApplicationSection(onExitApp: () -> Unit) {
         }
     }
 }
+

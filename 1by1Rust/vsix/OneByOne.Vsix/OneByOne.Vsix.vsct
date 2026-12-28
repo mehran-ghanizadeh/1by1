@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+
+  <Commands package="guidOneByOnePackage">
+
+    <Groups>
+      <Group guid="guidOneByOneCmdSet" id="ViewMenuGroup" priority="0x0600">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_MENU_VIEW" />
+      </Group>
+      <Group guid="guidOneByOneCmdSet" id="OtherWindowsGroup" priority="0x0100">
+        <Parent guid="guidSHLMainMenu" id="IDG_VS_WNDO_OTRWNDWS1" />
+      </Group>
+    </Groups>
+
+    <Buttons>
+      <Button guid="guidOneByOneCmdSet" id="cmdidShowPlayer" priority="0x0100" type="Button">
+        <Parent guid="guidOneByOneCmdSet" id="ViewMenuGroup" />
+        <Icon guid="guidImages" id="bmpPlayer" />
+        <CommandFlag>IconAndText</CommandFlag>
+        <Strings>
+          <ButtonText>1by1</ButtonText>
+          <MenuText>&amp;1by1</MenuText>
+        </Strings>
+      </Button>
+    </Buttons>
+
+    <Bitmaps>
+      <Bitmap guid="guidImages" href="Resources\onebyone-16.png" usedList="bmpPlayer" />
+    </Bitmaps>
+
+  </Commands>
+
+  <CommandPlacements>
+    <CommandPlacement guid="guidOneByOneCmdSet" id="cmdidShowPlayer" priority="0x0100">
+      <Parent guid="guidOneByOneCmdSet" id="OtherWindowsGroup" />
+    </CommandPlacement>
+  </CommandPlacements>
+
+  <Symbols>
+    <GuidSymbol name="guidOneByOnePackage" value="{e6f9f199-7b4a-407c-921d-5f9c88962eea}" />
+    <GuidSymbol name="guidOneByOneCmdSet" value="{cad52a9a-02e8-479d-a053-ba89adc23119}">
+      <IDSymbol name="ViewMenuGroup" value="0x1020" />
+      <IDSymbol name="OtherWindowsGroup" value="0x1021" />
+      <IDSymbol name="cmdidShowPlayer" value="0x0100" />
+    </GuidSymbol>
+    <GuidSymbol name="guidImages" value="{2434b137-6f80-4b9c-a591-9968bf94720e}">
+      <IDSymbol name="bmpPlayer" value="1" />
+    </GuidSymbol>
+  </Symbols>
+
+</CommandTable>

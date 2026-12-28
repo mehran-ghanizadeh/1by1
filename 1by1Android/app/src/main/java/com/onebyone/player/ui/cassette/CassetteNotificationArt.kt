@@ -128,7 +128,7 @@ object CassetteNotificationArt {
             coverBmp = decodeSampledCover(embeddedCover, 128)
             val hasCover = coverBmp != null
             if (coverBmp != null) {
-                val cr = CassetteModel.labelCoverRect(fitted)
+                val cr = CassetteModel.labelCoverRect(fitted, cassetteStyle.shellStyle)
                 val coverDst = RectF(cr.x, cr.y, cr.right, cr.bottom)
                 val radius = CassetteModel.labelCoverRadiusPx(fitted.h)
                 val clipPath = Path().apply {
@@ -157,10 +157,10 @@ object CassetteNotificationArt {
                 val textLines = listOf(lines.first, lines.second)
                 textLines.forEachIndexed { ix, rawText ->
                     if (rawText.isBlank()) return@forEachIndexed
-                    val rBox = CassetteModel.labelLineRectFor(fitted, ix, hasCover)
+                    val rBox = CassetteModel.labelLineRectFor(fitted, ix, hasCover, cassetteStyle.shellStyle)
                     val fontPx = CassetteModel.labelFontPx(fitted.h, ix)
                     val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = Color.argb(if (ix == 0) 230 else 199, 0x1E, 0x1B, 0x2E)
+                        color = CassetteShellVariants.labelInkRgb(cassetteStyle).let { ink -> Color.argb(if (ix == 0) 230 else 199, ink[0], ink[1], ink[2]) }
                         textSize = fontPx
                         typeface = if (ix == 0) Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) else Typeface.SANS_SERIF
                         textAlign = if (hasCover) Paint.Align.LEFT else Paint.Align.CENTER

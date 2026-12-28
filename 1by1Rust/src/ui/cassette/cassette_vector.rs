@@ -12,7 +12,10 @@
 use smallvec::SmallVec;
 use std::sync::OnceLock;
 
-use super::{tape_index, CassetteShellColor, LabelStyle, TAPE_PALETTE};
+use super::{tape_index, CassetteModel, CassetteShellColor, LabelStyle, TAPE_PALETTE};
+
+#[path = "cassette_models.rs"]
+mod cassette_models;
 
 pub const LW: f32 = 978.0;
 pub const LH: f32 = 636.0;
@@ -1156,7 +1159,24 @@ fn reel_layers_cov(dx: f32, dy: f32, sn: f32, cs: f32, aa: f32) -> (f32, f32) {
     (dark_cov, white_cov)
 }
 
-fn render_overlay_canvas(ow: u32, oh: u32, progress: f32, angle_deg: f32, aa_scale: f32, tape_idx: u8) -> Canvas {
+
+/// Retro reel-hub colours. Index 0 is the original cream-white hub, used when no track is loaded.
+pub const HUB_PALETTE: [[f32; 3]; 8] = [
+    [242.0, 241.0, 229.0], // white (original hub)
+    [245.0, 233.0, 200.0], // cream
+    [124.0, 203.0, 255.0], // sky blue
+    [255.0, 216.0, 77.0],  // yellow
+    [255.0, 148.0, 66.0],  // orange
+    [255.0, 92.0, 92.0],   // bright red
+    [102.0, 224.0, 122.0], // bright green
+    [199.0, 155.0, 255.0], // lilac
+];
+
+pub fn hub_rgb(hub: u8) -> [f32; 3] {
+    HUB_PALETTE[(hub as usize) % HUB_PALETTE.len()]
+}
+
+fn render_overlay_canvas(ow: u32, oh: u32, progress: f32, angle_deg: f32, aa_scale: f32, tape_idx: u8, hub: u8) -> Canvas {
     let (ox0, oy0, ox1, oy1) = super::OVERLAY_SRC;
     let sx = (ox1 - ox0) / ow as f32;
     let sy = (oy1 - oy0) / oh as f32;
@@ -1202,7 +1222,7 @@ fn render_overlay_canvas(ow: u32, oh: u32, progress: f32, angle_deg: f32, aa_sca
                     cv.over(i, [36.0, 29.0, 56.0], dark_cov * disk);
                 }
                 if white_cov > 0.0 {
-                    cv.over(i, [242.0, 241.0, 229.0], white_cov * disk);
+                    cv.over(i, hub_rgb(hub), white_cov * disk);
                 }
             }
         }
@@ -1212,27 +1232,27 @@ fn render_overlay_canvas(ow: u32, oh: u32, progress: f32, angle_deg: f32, aa_sca
 
 /// Renders the overlay crop (OVERLAY_SRC) at the scale of a full_w x full_h cassette.
 /// Returns (width, height, premultiplied BGRA).
-pub fn render_overlay_bgra(full_w: u32, full_h: u32, progress: f32, angle_deg: f32, tape_idx: u8) -> (u32, u32, Vec<u8>) {
+pub fn render_overlay_bgra(full_w: u32, full_h: u32, progress: f32, angle_deg: f32, tape_idx: u8, hub: u8) -> (u32, u32, Vec<u8>) {
     let (ox0, oy0, ox1, oy1) = super::OVERLAY_SRC;
     let sx = LW / full_w as f32;
     let sy = LH / full_h as f32;
     let ow = (((ox1 - ox0) / sx).round() as u32).max(1);
     let oh = (((oy1 - oy0) / sy).round() as u32).max(1);
     let cv = if full_w <= 360 {
-        let raw = render_overlay_canvas(ow * 2, oh * 2, progress, angle_deg, 1.15, tape_idx);
+        let raw = render_overlay_canvas(ow * 2, oh * 2, progress, angle_deg, 1.15, tape_idx, hub);
         let mut down = downsample_area(&raw, ow, oh);
         let sigma = if full_w <= 180 { 0.45 } else { 0.35 };
         gaussian_soften_premul(&mut down, sigma);
         down
     } else {
-        render_overlay_canvas(ow, oh, progress, angle_deg, 1.0, tape_idx)
+        render_overlay_canvas(ow, oh, progress, angle_deg, 1.0, tape_idx, hub)
     };
     (ow, oh, cv.to_premul_bgra())
 }
 
 /// Composites the overlay (tape + reels) onto a premultiplied BGRA cassette of tw x th.
-pub fn composite_overlay_bgra(dst: &mut [u8], tw: u32, th: u32, progress: f32, angle_deg: f32, tape_idx: u8) {
-    let (ow, oh, ov) = render_overlay_bgra(tw, th, progress, angle_deg, tape_idx);
+pub fn composite_overlay_bgra(dst: &mut [u8], tw: u32, th: u32, progress: f32, angle_deg: f32, tape_idx: u8, hub: u8) {
+    let (ow, oh, ov) = render_overlay_bgra(tw, th, progress, angle_deg, tape_idx, hub);
     let sx = tw as f32 / LW;
     let sy = th as f32 / LH;
     let dx0 = (super::OVERLAY_SRC.0 * sx).round() as u32;
@@ -1259,5 +1279,41 @@ pub fn composite_overlay_bgra(dst: &mut [u8], tw: u32, th: u32, progress: f32, a
                 dst[di + k] = (s + d * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
             }
         }
+    }
+}
+
+/// Static shell of any body model (Classic keeps its original renderer byte-for-byte).
+pub fn render_model_shell_bgra(w: u32, h: u32, hue: Option<LabelStyle>, shell: CassetteShellColor, model: CassetteModel) -> Vec<u8> {
+    if model == CassetteModel::Classic {
+        render_shell_bgra(w, h, hue, shell)
+    } else {
+        cassette_models::render_model_shell(w, h, hue, shell, model).to_premul_bgra()
+    }
+}
+
+/// Overlay crop rectangle (source px) for a body model.
+pub fn overlay_src_for(model: CassetteModel) -> (f32, f32, f32, f32) {
+    if model == CassetteModel::Classic {
+        super::OVERLAY_SRC
+    } else {
+        cassette_models::WIDE_OVERLAY_SRC
+    }
+}
+
+/// Overlay (tape + reels + model extras) for any body model.
+pub fn render_model_overlay_bgra(full_w: u32, full_h: u32, progress: f32, angle_deg: f32, tape_idx: u8, model: CassetteModel, hub: u8) -> (u32, u32, Vec<u8>) {
+    if model == CassetteModel::Classic {
+        render_overlay_bgra(full_w, full_h, progress, angle_deg, tape_idx, hub)
+    } else {
+        cassette_models::render_model_overlay(full_w, full_h, progress, angle_deg, tape_idx, model, hub)
+    }
+}
+
+/// Composites the model overlay onto a premultiplied BGRA cassette of tw x th.
+pub fn composite_model_overlay_bgra(dst: &mut [u8], tw: u32, th: u32, progress: f32, angle_deg: f32, tape_idx: u8, model: CassetteModel, hub: u8) {
+    if model == CassetteModel::Classic {
+        composite_overlay_bgra(dst, tw, th, progress, angle_deg, tape_idx, hub);
+    } else {
+        cassette_models::composite_model_overlay(dst, tw, th, progress, angle_deg, tape_idx, model, hub);
     }
 }

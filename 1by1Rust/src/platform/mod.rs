@@ -7,6 +7,9 @@ use std::sync::Mutex;
 pub mod integration;
 pub use integration::{IntegrationState, apply_integration_state, read_integration_state};
 
+pub mod ipc;
+pub use ipc::{EmbedConfig, IpcClient, IpcCommand, IpcOutbound};
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

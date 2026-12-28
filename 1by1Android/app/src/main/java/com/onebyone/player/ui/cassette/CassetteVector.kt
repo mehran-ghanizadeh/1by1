@@ -127,7 +127,7 @@ object CassetteVector {
     // ---- Traced cubic-Bezier paths (cached once; zero per-frame allocations) ----
 
     /** Outer shell silhouette (border midline) with arched top, gentle inward taper, and protruding chin. */
-    private val outerShellPath: Path by lazy {
+    internal val outerShellPath: Path by lazy {
         Path().apply {
             moveTo(55f, 17.5f)
             cubicTo(250f, 11.5f, 680f, 9.0f, 924f, 15.0f)
@@ -147,7 +147,7 @@ object CassetteVector {
     }
 
     /** Full-length left-wall & arched top-edge inner bevel highlight ribbon (top-left light). */
-    private val topBevelPath: Path by lazy {
+    internal val topBevelPath: Path by lazy {
         Path().apply {
             moveTo(31.5f, 584.0f)
             cubicTo(27.0f, 495.0f, 17.5f, 300.0f, 18.5f, 62.0f)
@@ -194,7 +194,7 @@ object CassetteVector {
     }
 
     /** Central tape window housing. */
-    private val windowFramePath: Path by lazy {
+    internal val windowFramePath: Path by lazy {
         Path().apply {
             moveTo(214f, 207.0f)
             cubicTo(380f, 205.0f, 600f, 204.0f, 764f, 205.0f)
@@ -210,7 +210,7 @@ object CassetteVector {
     }
 
     /** Wide raised bottom trapezoid (head bridge). */
-    private val trapezoidPath: Path by lazy {
+    internal val trapezoidPath: Path by lazy {
         Path().apply {
             moveTo(232f, 453.0f)
             cubicTo(380f, 451.0f, 600f, 451.0f, 750f, 452.0f)
@@ -238,7 +238,7 @@ object CassetteVector {
     }
 
     /** Inner top & left bevel highlight ribbon inside the raised trapezoid (top-left light). */
-    private val trapezoidInnerHighlightPath: Path by lazy {
+    internal val trapezoidInnerHighlightPath: Path by lazy {
         Path().apply {
             moveTo(174.0f, 614.0f)
             cubicTo(177.0f, 562.0f, 187.0f, 518.0f, 198.0f, 486.0f)
@@ -249,7 +249,7 @@ object CassetteVector {
     }
 
     /** Only the central viewing cavity: the wound tape is visible there, never inside the reel holes. */
-    private val cavityPath: Path by lazy {
+    internal val cavityPath: Path by lazy {
         Path().apply {
             addRoundRect(RectF(CAVITY[0], CAVITY[1], CAVITY[2], CAVITY[3]), CassetteModel.WIN_RADIUS, CassetteModel.WIN_RADIUS, Path.Direction.CW)
         }
@@ -288,6 +288,10 @@ object CassetteVector {
      * [angleDeg] rotates the reels clockwise.
      */
     fun draw(canvas: Canvas, style: CassetteStyle, progress: Float, angleDeg: Float, shadow: Boolean) {
+        if (style.shellStyle != CassetteShellStyle.CLASSIC) {
+            CassetteShellVariants.draw(canvas, style, progress, angleDeg, shadow)
+            return
+        }
         // Punch the two reel holes + central cavity out of everything drawn for the shell (including
         // the soft shadow), so they stay fully transparent on every GPU and on the Compose canvas.
         // clipOutPath is used instead of PorterDuff CLEAR, which is unreliable on hardware canvases.
@@ -374,6 +378,7 @@ object CassetteVector {
 
         // Delicate 6-tooth white reels with dark inner contour. Both layers are hollow
         // (ring + 6 teeth), so the spindle centre (r < 24.5) stays transparent.
+        currentHubRgb = hubRgb(style.hash)
         drawReel(canvas, CassetteModel.REEL_LEFT, angleDeg)
         drawReel(canvas, CassetteModel.REEL_RIGHT, angleDeg)
 
@@ -391,7 +396,7 @@ object CassetteVector {
             5f, 5f, stroke,
         )
 
-        // Crisp dark-tinted outer shell border.
+        // Authentic dark-tinted outer shell border (CLASSIC 3D molded rim).
         stroke.shader = null
         stroke.color = argb(border)
         stroke.strokeWidth = SHELL_BORDER
@@ -498,6 +503,28 @@ object CassetteVector {
         Path(ring).apply { op(teeth, Path.Op.UNION) }
     }
 
+    /** Hub colour for the reel currently being drawn (set per track from the content hash). */
+    internal var currentHubRgb: IntArray = intArrayOf(242, 244, 248)
+
+    internal fun drawReelForStyle(canvas: Canvas, center: Pair<Float, Float>, angleDeg: Float) = drawReel(canvas, center, angleDeg)
+
+    /** 8 retro hub colours: White, Cream, Sky Blue, Yellow, Orange, Bright Red, Bright Green, Lilac. */
+    val HUB_PALETTE: Array<IntArray> = arrayOf(
+        intArrayOf(242, 244, 248),
+        intArrayOf(245, 233, 200),
+        intArrayOf(124, 203, 255),
+        intArrayOf(255, 216, 77),
+        intArrayOf(255, 148, 66),
+        intArrayOf(255, 92, 92),
+        intArrayOf(102, 224, 122),
+        intArrayOf(199, 155, 255),
+    )
+
+    /** Deterministic hub colour from independent hash bits 48..50; White when there is no track hash. */
+    fun hubRgb(hash: ULong?): IntArray =
+        if (hash == null) HUB_PALETTE[0] else HUB_PALETTE[((hash shr 48) and 7uL).toInt()]
+    internal fun drawTrapezoidForStyle(canvas: Canvas, base: IntArray, border: IntArray) = drawTrapezoid(canvas, base, border)
+    internal fun drawScrewForStyle(canvas: Canvas, cx: Float, cy: Float, border: IntArray) = drawScrew(canvas, cx, cy, border)
     private fun drawReel(canvas: Canvas, center: Pair<Float, Float>, angleDeg: Float) {
         canvas.save()
         canvas.translate(center.first, center.second)
@@ -507,7 +534,7 @@ object CassetteVector {
         fill.color = Color.rgb(36, 29, 56)
         canvas.drawPath(reelDarkOutlinePath, fill)
         // Sleek cream-white outer ring + 6 slender teeth on top.
-        fill.color = Color.rgb(242, 241, 229)
+        fill.color = argb(currentHubRgb)
         canvas.drawPath(reelWhitePath, fill)
         canvas.restore()
     }

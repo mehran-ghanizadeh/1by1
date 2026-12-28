@@ -5,6 +5,7 @@ import com.onebyone.player.model.NotificationArtworkMode
 import com.onebyone.player.model.ListItemHeight
 import com.onebyone.player.model.PlayerSettings
 import com.onebyone.player.model.RepeatMode
+import com.onebyone.player.ui.dancer.DancerCatalog
 
 class SettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences("onebyone_settings", Context.MODE_PRIVATE)
@@ -44,6 +45,7 @@ class SettingsRepository(context: Context) {
             cassetteExpanded = viewMode.cassetteExpanded,
             cassetteOrientationLocked = viewMode.orientationLocked,
             listItemHeightPct = ListItemHeight.sanitize(prefs.getInt(KEY_LIST_ITEM_HEIGHT, ListItemHeight.DEFAULT)),
+            dancerId = DancerCatalog.sanitize(prefs.getString(KEY_DANCER_ID, DancerCatalog.CASSETTE_ID)),
         )
     }
 
@@ -70,6 +72,7 @@ class SettingsRepository(context: Context) {
             .putBoolean(KEY_HEADSET_AUTO_PLAY, settings.headsetAutoPlay)
             .putBoolean(KEY_AMOLED_CASSETTE_BG, settings.amoledCassetteBg)
             .putInt(KEY_LIST_ITEM_HEIGHT, ListItemHeight.sanitize(settings.listItemHeightPct))
+            .putString(KEY_DANCER_ID, DancerCatalog.sanitize(settings.dancerId))
             // View mode is written separately by saveViewMode (immediately on every switch), so a
             // settings save from a stale snapshot can never overwrite it.
             .apply()
@@ -152,6 +155,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_CASSETTE_ORIENTATION_LOCKED = "view_cassette_orientation_locked"
         private const val KEY_PLAYBACK_SESSION = "playback_session"
         private const val KEY_LIST_ITEM_HEIGHT = "list_item_height_pct"
+        private const val KEY_DANCER_ID = "dancer_id"
     }
 }
+
 

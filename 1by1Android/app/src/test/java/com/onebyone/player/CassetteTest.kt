@@ -23,13 +23,14 @@ class CassetteTest {
     @Test
     fun spoolRadiiEndpointsAndMiddle() {
         val (l0, r0) = CassetteModel.spoolRadii(0f)
-        assertEquals(CassetteModel.SPOOL_R_MIN, l0, 1e-3f)
-        assertEquals(CassetteModel.SPOOL_R_MAX, r0, 1e-3f)
+        // Left supply reel starts full at 00:00 (same as Windows).
+        assertEquals(CassetteModel.SPOOL_R_MAX, l0, 1e-3f)
+        assertEquals(CassetteModel.SPOOL_R_MIN, r0, 1e-3f)
         val (lm, rm) = CassetteModel.spoolRadii(0.5f)
         assertEquals(lm, rm, 1e-3f)
         val (l1, r1) = CassetteModel.spoolRadii(1f)
-        assertEquals(CassetteModel.SPOOL_R_MAX, l1, 1e-3f)
-        assertEquals(CassetteModel.SPOOL_R_MIN, r1, 1e-3f)
+        assertEquals(CassetteModel.SPOOL_R_MIN, l1, 1e-3f)
+        assertEquals(CassetteModel.SPOOL_R_MAX, r1, 1e-3f)
     }
 
     @Test
@@ -41,13 +42,13 @@ class CassetteTest {
 
     @Test
     fun spoolRadiiMonotonicAndConstantArea() {
-        var prevL = -1f
-        var prevR = Float.MAX_VALUE
+        var prevL = Float.MAX_VALUE
+        var prevR = -1f
         val area0 = CassetteModel.spoolRadii(0f).let { it.first * it.first + it.second * it.second }
         for (i in 0..100) {
             val (l, r) = CassetteModel.spoolRadii(i / 100f)
-            assertTrue("left grows", l >= prevL - 1e-3f)
-            assertTrue("right shrinks", r <= prevR + 1e-3f)
+            assertTrue("left shrinks", l <= prevL + 1e-3f)
+            assertTrue("right grows", r >= prevR - 1e-3f)
             assertEquals(area0, l * l + r * r, 1f)
             prevL = l
             prevR = r
