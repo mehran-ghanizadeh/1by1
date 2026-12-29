@@ -636,7 +636,7 @@ fun MainScreen(
                                     subtitle = dancerTags?.artist?.takeIf { it.isNotBlank() } ?: cassetteTrack?.artist.orEmpty(),
                                 )
                                 ExpandedDancer(
-                                    dancerId = settings.dancerId,
+                                    dancerId = DancerCatalog.dancerForHash(cassetteRes?.hash),
                                     motion = cassetteMotion,
                                     playbackSpeed = playbackSpeed,
                                     showShadow = !settings.amoledCassetteBg,
@@ -1017,6 +1017,7 @@ fun MainScreen(
                 onPickSoundFont = onPickSoundFont,
                 onResetSoundFont = onResetSoundFont,
                 onSelectDancer = onSelectDancer,
+                trackHash = cassetteRes?.hash,
                 onSelectNotificationArtwork = onSelectNotificationArtwork,
                 onToggleLockscreenCassette = onToggleLockscreenCassette,
                 onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,

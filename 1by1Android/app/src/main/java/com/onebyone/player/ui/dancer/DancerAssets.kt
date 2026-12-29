@@ -12,17 +12,30 @@ data class DancerOption(
 )
 
 /**
- * Catalog of player animations (Cassette + 9 normalized 30-frame dancers) and pure frame-clock math.
+ * Catalog of player animations and pure frame-clock math.
+ *
+ * v1.0.26: Settings -> Display -> Animation offers exactly two choices, "Cassette" and "Dancer".
+ * "Dancer" covers all 9 normalized 30-frame dancers: the character shown is picked
+ * deterministically from the current track's content hash (the same hash that drives the cassette
+ * shell model / colours), so it changes from song to song and is stable for a given file.
+ * Saved values of the former individual dancer options (e.g. "tyris_flare") migrate to "dancer".
  */
 object DancerCatalog {
     const val CASSETTE_ID = "cassette"
+    const val DANCER_ID = "dancer"
     const val FRAME_COUNT = 30
     const val BASE_FPS = 15.0
     const val FRAME_WIDTH = 576
     const val FRAME_HEIGHT = 532
 
+    /** The two Settings choices. */
     val OPTIONS: List<DancerOption> = listOf(
         DancerOption(CASSETTE_ID, "Cassette"),
+        DancerOption(DANCER_ID, "Dancer"),
+    )
+
+    /** The 9 dancer characters behind the single "Dancer" option (asset folder ids). */
+    val DANCERS: List<DancerOption> = listOf(
         DancerOption("tyris_flare", "Tyris Flare"),
         DancerOption("anna_williams", "Anna Williams"),
         DancerOption("nina_williams", "Nina Williams"),
@@ -34,26 +47,62 @@ object DancerCatalog {
         DancerOption("nina_bikini", "Nina Bikini"),
     )
 
-    val DANCERS: List<DancerOption> = OPTIONS.filter { it.id != CASSETTE_ID }
+    private val dancerIds: Set<String> = DANCERS.map { it.id }.toSet()
+    private val byId: Map<String, DancerOption> = (OPTIONS + DANCERS).associateBy { it.id }
 
-    private val byId: Map<String, DancerOption> = OPTIONS.associateBy { it.id }
+    /** True for one of the 9 concrete dancer asset ids. */
+    fun isDancerAsset(id: String?): Boolean = id != null && dancerIds.contains(id)
 
-    fun sanitize(id: String?): String =
-        if (id != null && byId.containsKey(id)) id else CASSETTE_ID
+    /**
+     * Normalizes a saved / selected Animation value to "cassette" or "dancer".
+     * Legacy individual dancer ids ("tyris_flare" ... "nina_bikini") migrate to "dancer".
+     */
+    fun sanitize(id: String?): String = when {
+        id == DANCER_ID -> DANCER_ID
+        isDancerAsset(id) -> DANCER_ID
+        else -> CASSETTE_ID
+    }
 
-    fun isDancer(id: String?): Boolean = sanitize(id) != CASSETTE_ID
+    fun isDancer(id: String?): Boolean = sanitize(id) == DANCER_ID
 
     fun optionFor(id: String?): DancerOption =
-        byId[sanitize(id)] ?: OPTIONS.first()
+        if (isDancer(id)) OPTIONS[1] else OPTIONS[0]
+
+    /** Display name of a concrete dancer asset id (falls back to "Dancer"). */
+    fun dancerName(assetId: String?): String =
+        DANCERS.firstOrNull { it.id == assetId }?.displayName ?: "Dancer"
+
+    /**
+     * Salt mixed into the track hash before picking the dancer, so the dancer choice is
+     * independent of the cassette shell model (bits 40..42), hub colour (bits 48..50) and the
+     * shell / label / tape colour bits (0..27) of the same content hash.
+     */
+    const val DANCER_SALT: ULong = 0xD1B54A32D192ED03UL
+
+    /**
+     * Deterministic dancer asset id for a track content hash. Null hash (no track yet) -> first dancer.
+     */
+    fun dancerForHash(hash: ULong?): String {
+        if (hash == null) return DANCERS.first().id
+        val mixed = com.onebyone.player.ui.cassette.TrackColorHash.splitMix64(hash xor DANCER_SALT)
+        return DANCERS[((mixed shr 17) % DANCERS.size.toULong()).toInt()].id
+    }
+
+    /** Asset folder id to load for [dancerId]: a concrete dancer id, or the hash pick for "dancer". */
+    fun resolveAssetId(dancerId: String?, hash: ULong?): String =
+        if (isDancerAsset(dancerId)) dancerId!! else dancerForHash(hash)
+
+    private fun assetId(dancerId: String): String =
+        if (isDancerAsset(dancerId)) dancerId else DANCERS.first().id
 
     fun frameAssetPath(dancerId: String, frameIndex: Int): String {
-        val safeId = sanitize(dancerId)
+        val safeId = assetId(dancerId)
         val idx = frameIndex.coerceIn(0, FRAME_COUNT - 1)
         return String.format(Locale.US, "dancers/%s/frame_%02d.png", safeId, idx)
     }
 
     fun previewAssetPath(dancerId: String): String {
-        val safeId = sanitize(dancerId)
+        val safeId = assetId(dancerId)
         return "dancers/$safeId/preview.png"
     }
 
@@ -90,7 +139,7 @@ object DancerCatalog {
 
 /**
  * Lazy bitmap cache that keeps ONLY the currently active dancer's 30 frames in memory.
- * Switching to another dancer (or back to Cassette) drops the previous dancer's frame references
+ * Switching to another dancer (track change, or back to Cassette) drops the previous dancer's frame references
  * so memory stays bounded. Small 96x89 Settings previews are cached separately (~34 KB each).
  */
 object DancerBitmapCache {
@@ -102,8 +151,8 @@ object DancerBitmapCache {
     private val previews = LinkedHashMap<String, ImageBitmap>()
 
     fun loadFrames(context: Context, dancerId: String): List<ImageBitmap> {
-        val safeId = DancerCatalog.sanitize(dancerId)
-        if (safeId == DancerCatalog.CASSETTE_ID) {
+        val safeId = dancerId
+        if (!DancerCatalog.isDancerAsset(safeId)) {
             clearActiveFrames()
             return emptyList()
         }
@@ -130,7 +179,8 @@ object DancerBitmapCache {
                 activeDancerId = safeId
                 activeFrames = decoded
             }
-            return activeFrames.takeIf { activeDancerId == safeId } ?: decoded
+            // Incomplete decode: return empty so callers keep showing the previous dancer.
+            return if (activeDancerId == safeId) activeFrames else emptyList()
         }
     }
 
@@ -142,8 +192,8 @@ object DancerBitmapCache {
     }
 
     fun loadPreview(context: Context, dancerId: String): ImageBitmap? {
-        val safeId = DancerCatalog.sanitize(dancerId)
-        if (safeId == DancerCatalog.CASSETTE_ID) return null
+        val safeId = dancerId
+        if (!DancerCatalog.isDancerAsset(safeId)) return null
         synchronized(previewLock) {
             previews[safeId]?.let { return it }
         }

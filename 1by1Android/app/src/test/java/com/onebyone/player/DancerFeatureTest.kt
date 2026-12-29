@@ -47,15 +47,20 @@ class DancerFeatureTest {
             "Katarina Alves",
             "Nina Bikini",
         )
-        assertEquals(expectedIds, DancerCatalog.OPTIONS.map { it.id })
-        assertEquals(expectedNames, DancerCatalog.OPTIONS.map { it.displayName })
+        // v1.0.26: the dropdown offers only Cassette and Dancer; the 9 characters live in DANCERS.
+        assertEquals(listOf("cassette", "dancer"), DancerCatalog.OPTIONS.map { it.id })
+        assertEquals(listOf("Cassette", "Dancer"), DancerCatalog.OPTIONS.map { it.displayName })
+        assertEquals(expectedIds.filter { it != "cassette" }, DancerCatalog.DANCERS.map { it.id })
+        assertEquals(expectedNames.filter { it != "Cassette" }, DancerCatalog.DANCERS.map { it.displayName })
+
         assertEquals(9, DancerCatalog.DANCERS.size)
         assertFalse(DancerCatalog.isDancer("cassette"))
         assertFalse(DancerCatalog.isDancer(null))
         assertFalse(DancerCatalog.isDancer("unknown_id"))
         assertEquals("cassette", DancerCatalog.sanitize("unknown_id"))
         assertTrue(DancerCatalog.isDancer("tyris_flare"))
-        assertEquals("Lara Croft", DancerCatalog.optionFor("lara_croft").displayName)
+        assertEquals("Dancer", DancerCatalog.optionFor("lara_croft").displayName)
+        assertEquals("Lara Croft", DancerCatalog.dancerName("lara_croft"))
     }
 
     // ---------------- 2. Asset paths & on-disk verification ----------------
@@ -154,6 +159,6 @@ class DancerFeatureTest {
         val sheet = src("java/com/onebyone/player/ui/components/SettingsSheet.kt")
         assertTrue(sheet.contains("private fun DancerDropdownRow("))
         assertTrue(sheet.contains("DropdownMenu("))
-        assertTrue(sheet.contains("rememberDancerPreview(safeId)"))
+        assertTrue(sheet.contains("rememberDancerPreview(previewDancerId)"))
     }
 }

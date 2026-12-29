@@ -74,6 +74,8 @@ fun SettingsSheet(
     onPickSoundFont: () -> Unit,
     onResetSoundFont: () -> Unit,
     onSelectDancer: (String) -> Unit = {},
+    /** Content hash of the current (or last) track; picks the dancer shown in the Dancer preview. */
+    trackHash: ULong? = null,
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -191,6 +193,7 @@ fun SettingsSheet(
                     onUiScaleChange = onUiScaleChange,
                     onListItemHeightChange = onListItemHeightChange,
                     onSelectDancer = onSelectDancer,
+                    trackHash = trackHash,
                     onSelectNotificationArtwork = onSelectNotificationArtwork,
                     onToggleLockscreenCassette = onToggleLockscreenCassette,
                     onToggleAmoledCassetteBg = onToggleAmoledCassetteBg,
@@ -225,6 +228,8 @@ private fun DisplaySection(
     onUiScaleChange: (Float) -> Unit,
     onListItemHeightChange: (Int) -> Unit = {},
     onSelectDancer: (String) -> Unit = {},
+    /** Content hash of the current (or last) track; picks the dancer shown in the Dancer preview. */
+    trackHash: ULong? = null,
     onSelectNotificationArtwork: (NotificationArtworkMode) -> Unit = {},
     onToggleLockscreenCassette: (Boolean) -> Unit = {},
     onToggleAmoledCassetteBg: (Boolean) -> Unit = {},
@@ -286,6 +291,7 @@ private fun DisplaySection(
     DancerDropdownRow(
         selectedId = settings.dancerId,
         onSelect = onSelectDancer,
+        trackHash = trackHash,
     )
 
     Spacer(Modifier.height(8.dp))
@@ -616,14 +622,15 @@ private fun ThemeSwatchDot(p: com.onebyone.player.ui.theme.OneByOnePalette) {
 }
 
 /**
- * Settings -> Display: Animation / Dancer popup dropdown with a small preview underneath
- * when a dancer is selected. Uses DropdownMenu so it floats over the content without pushing
+ * Settings -> Display: Animation popup dropdown (Cassette / Dancer) with a small preview underneath
+ * when Dancer is selected: the dancer of the current track, which changes with each track. Uses DropdownMenu so it floats over the content without pushing
  * items below downward.
  */
 @Composable
 private fun DancerDropdownRow(
     selectedId: String,
     onSelect: (String) -> Unit,
+    trackHash: ULong? = null,
 ) {
     val palette = LocalOneByOnePalette.current
     val safeId = DancerCatalog.sanitize(selectedId)
@@ -711,10 +718,13 @@ private fun DancerDropdownRow(
         }
 
         if (DancerCatalog.isDancer(safeId)) {
-            val preview = rememberDancerPreview(safeId)
-            Row(
+            // The single Dancer option shows the current track's dancer (hash-picked, like the cassette model).
+            val previewDancerId = DancerCatalog.dancerForHash(trackHash)
+            val preview = rememberDancerPreview(previewDancerId)
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -728,13 +738,20 @@ private fun DancerDropdownRow(
                     if (preview != null) {
                         Image(
                             bitmap = preview,
-                            contentDescription = selectedOption.displayName,
+                            contentDescription = DancerCatalog.dancerName(previewDancerId),
                             contentScale = ContentScale.Fit,
                             filterQuality = FilterQuality.High,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
                 }
+                Text(
+                    text = DancerCatalog.dancerName(previewDancerId) + " - Changes with each track",
+                    color = palette.fg.copy(alpha = 0.6f),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

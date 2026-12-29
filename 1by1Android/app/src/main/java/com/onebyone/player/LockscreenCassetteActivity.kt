@@ -388,7 +388,7 @@ private fun LockscreenCassetteContent(
                         subtitle = dancerTags?.artist?.takeIf { it.isNotBlank() } ?: currentTrack?.artist.orEmpty(),
                     )
                     ExpandedDancer(
-                        dancerId = settings.dancerId,
+                        dancerId = DancerCatalog.dancerForHash(cassetteRes?.hash),
                         motion = cassetteMotion,
                         playbackSpeed = playback.speed,
                         showShadow = !settings.amoledCassetteBg,

@@ -141,7 +141,7 @@ data class PlayerSettings(
     val cassetteOrientationLocked: Boolean = false,
     /** Settings -> Display -> Item height: track/folder row height as a percentage (50..200, default 100). */
     val listItemHeightPct: Int = ListItemHeight.DEFAULT,
-    /** Settings -> Display -> Animation: "cassette" (default) or one of the 9 dancer ids. */
+    /** Settings -> Display -> Animation: "cassette" (default) or "dancer" (character picked per track from its hash). */
     val dancerId: String = "cassette",
 )
 

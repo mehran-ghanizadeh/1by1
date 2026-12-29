@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,37 +44,52 @@ import com.onebyone.player.ui.cassette.CassetteMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/** Frames currently shown, tagged with the dancer asset id they belong to. */
+private data class LoadedDancerFrames(val id: String, val frames: List<ImageBitmap>)
+
 /**
- * Lazily loads only the currently selected dancer's 30 frames on Dispatchers.IO.
+ * Lazily loads only the current dancer's 30 frames on Dispatchers.IO.
+ *
+ * When [dancerId] changes (track change in "Dancer" mode) the previously shown frames stay on
+ * screen until the new dancer is fully decoded, so the stage never flashes blank. The cache keeps
+ * only the newest dancer's frames; the previous list is dropped as soon as it is replaced.
  */
 @Composable
 fun rememberDancerFrames(dancerId: String): List<ImageBitmap> {
     val context = LocalContext.current.applicationContext
-    val safeId = DancerCatalog.sanitize(dancerId)
-    var frames by remember(safeId) { mutableStateOf<List<ImageBitmap>>(emptyList()) }
-    LaunchedEffect(safeId) {
-        frames = withContext(Dispatchers.IO) {
-            DancerBitmapCache.loadFrames(context, safeId)
+    var loaded by remember { mutableStateOf<LoadedDancerFrames?>(null) }
+    LaunchedEffect(dancerId) {
+        if (!DancerCatalog.isDancerAsset(dancerId)) {
+            loaded = null
+            withContext(Dispatchers.IO) { DancerBitmapCache.clearActiveFrames() }
+            return@LaunchedEffect
+        }
+        val frames = withContext(Dispatchers.IO) {
+            DancerBitmapCache.loadFrames(context, dancerId)
+        }
+        if (frames.size == DancerCatalog.FRAME_COUNT) {
+            loaded = LoadedDancerFrames(dancerId, frames)
         }
     }
-    return frames
+    return loaded?.frames ?: emptyList()
 }
 
 /**
- * Lazily loads the small 96x89 preview bitmap for Settings -> Display on Dispatchers.IO.
+ * Lazily loads the small 96x89 preview bitmap of [dancerId] for Settings -> Display on
+ * Dispatchers.IO, keeping the previous preview until the new one is ready.
  */
 @Composable
 fun rememberDancerPreview(dancerId: String): ImageBitmap? {
     val context = LocalContext.current.applicationContext
-    val safeId = DancerCatalog.sanitize(dancerId)
-    var preview by remember(safeId) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(safeId) {
-        preview = if (DancerCatalog.isDancer(safeId)) {
-            withContext(Dispatchers.IO) {
-                DancerBitmapCache.loadPreview(context, safeId)
+    var preview by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(dancerId) {
+        if (DancerCatalog.isDancerAsset(dancerId)) {
+            val p = withContext(Dispatchers.IO) {
+                DancerBitmapCache.loadPreview(context, dancerId)
             }
+            if (p != null) preview = p
         } else {
-            null
+            preview = null
         }
     }
     return preview
@@ -122,7 +138,8 @@ fun rememberDancerFrameIndex(
 /**
  * Animated dancer stage for the expanded view and lockscreen.
  *
- * The 576x532 frame is contain-fitted and BOTTOM aligned (see [DancerStageLayout]), so the
+ * The whole 576x532 frame is contain-fitted (uniform scale, fully inside the stage) and BOTTOM
+ * aligned (see [DancerStageLayout]), so the
  * character's feet (baseline y = 512) rest right above the bottom of the stage, directly above the
  * track seek slider. A soft elliptical contact shadow is drawn under the feet, similar to the soft
  * drop shadow of the cassette.
@@ -135,7 +152,8 @@ fun ExpandedDancer(
     modifier: Modifier = Modifier,
     showShadow: Boolean = true,
 ) {
-    val safeId = DancerCatalog.sanitize(dancerId)
+    // [dancerId] is a concrete dancer asset id (resolved from the track hash by the caller).
+    val safeId = dancerId
     val frames = rememberDancerFrames(safeId)
     val preview = rememberDancerPreview(safeId)
     val frameIndex = rememberDancerFrameIndex(motion, playbackSpeed)
@@ -153,12 +171,12 @@ fun ExpandedDancer(
         if (bitmap != null && rect.w > 0f && rect.h > 0f) {
             Image(
                 bitmap = bitmap,
-                contentDescription = DancerCatalog.optionFor(safeId).displayName,
+                contentDescription = DancerCatalog.dancerName(safeId),
                 contentScale = ContentScale.FillBounds,
                 filterQuality = FilterQuality.High,
                 modifier = Modifier
                     .offset { IntOffset(rect.x.roundToInt(), rect.y.roundToInt()) }
-                    .size(with(density) { rect.w.toDp() }, with(density) { rect.h.toDp() }),
+                    .requiredSize(with(density) { rect.w.toDp() }, with(density) { rect.h.toDp() }),
             )
         }
     }

@@ -1,5 +1,6 @@
 package com.onebyone.player
 
+import com.onebyone.player.ui.dancer.DancerCatalog
 import com.onebyone.player.ui.dancer.DancerStageLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -121,8 +122,9 @@ class ScrollAndDancerLayoutTest {
     @Test
     fun dancerIsBottomAlignedSoFeetSitJustAboveStageBottom() {
         val tall = DancerStageLayout.fittedBottomRect(400f, 900f) // width constrained
-        // v1.0.14: scaled from the visible figure region; side overflow is allowed only into transparent margins.
-        assertTrue(tall.w >= 400f)
+        // v1.0.26: the whole frame is contain-fitted, so it never exceeds the stage width.
+        assertTrue(tall.w <= 400f + 0.01f)
+        assertTrue(tall.x >= -0.01f && tall.y >= -0.01f)
         val wide = DancerStageLayout.fittedBottomRect(2000f, 500f) // height constrained
         assertEquals(500f / (DancerStageLayout.FRAME_H + 0f) > 0f, true)
         for (r in listOf(tall, wide, DancerStageLayout.fittedBottomRect(800f, 400f))) {
@@ -155,27 +157,15 @@ class ScrollAndDancerLayoutTest {
     }
 
     @Test
-    fun dancerIsNoticeablyTallerFromVisibleFigureRegion() {
-        // Portrait phone stage (width constrained before): character ~25% taller than fitting the full 532 px frame.
+    fun dancerWholeFrameFitsInsideStageForEveryDancer() {
+        // v1.0.26: replaces the v1.0.14 "25% taller" visible-region scaling that pushed the frame out of the stage.
         val availW = 1080f; val availH = 1400f
-        val oldScale = availW / DancerStageLayout.FRAME_W
-        for (id in listOf("anna_williams", "catalina", "christie_monteiro", "julia_chang", "katarina_alves", "lara_croft", "nina_bikini", "nina_williams")) {
+        for (id in DancerCatalog.DANCERS.map { it.id }) {
             val r = DancerStageLayout.fittedBottomRect(availW, availH, id)
-            val scale = r.w / DancerStageLayout.FRAME_W
-            assertTrue(id + " scale " + scale / oldScale, scale / oldScale > 1.2f)
-            // Widest art stays inside the stage horizontally.
-            val half = DancerStageLayout.contentHalfWidth(id) - DancerStageLayout.SIDE_MARGIN
-            val cx = r.x + r.w / 2f
-            assertTrue(cx - half * scale >= -0.01f && cx + half * scale <= availW + 0.01f)
-            // Feet + shadow stay at the bottom of the stage.
+            assertTrue(id, r.x >= -0.01f && r.y >= -0.01f)
+            assertTrue(id, r.right <= availW + 0.01f && r.bottom <= availH + 0.01f)
+            assertEquals(id, 576f / 532f, r.w / r.h, 1e-4f)
             assertTrue(DancerStageLayout.shadowFor(r).bottom <= availH + 0.01f)
         }
-        // Tyris Flare's sword spans almost the whole frame width: never clipped horizontally.
-        val t = DancerStageLayout.fittedBottomRect(availW, availH, "tyris_flare")
-        val ts = t.w / DancerStageLayout.FRAME_W
-        val tcx = t.x + t.w / 2f
-        assertTrue(tcx - 272f * ts >= -0.01f && tcx + 272f * ts <= availW + 0.01f)
-        assertEquals(108f, DancerStageLayout.VISIBLE_SRC_TOP, 0f)
-        assertEquals(520f, DancerStageLayout.VISIBLE_SRC_BOTTOM, 0f)
     }
 }

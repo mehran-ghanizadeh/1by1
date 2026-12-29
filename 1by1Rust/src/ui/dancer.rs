@@ -8,7 +8,8 @@ use std::time::Instant;
 
 /// Default animation ID: the classic vector cassette.
 pub const CASSETTE_ID: &str = "cassette";
-
+/// Animation ID for the dancer picked from each track's content hash.
+pub const DANCER_ID: &str = "dancer";
 /// Normalized dancer frame dimensions (all 9 dancers share these exact dimensions & baseline).
 pub const FRAME_W: u32 = 576;
 pub const FRAME_H: u32 = 532;
@@ -33,6 +34,11 @@ pub struct AnimationOption {
 /// All selectable player animations in dropdown display order.
 pub const ANIMATION_OPTIONS: &[AnimationOption] = &[
     AnimationOption { id: CASSETTE_ID, name: "Cassette" },
+    AnimationOption { id: DANCER_ID, name: "Dancer" },
+];
+
+/// The nine embedded dancers. Their old individual IDs migrate to `dancer`.
+pub const DANCERS: &[AnimationOption] = &[
     AnimationOption { id: "tyris_flare", name: "Tyris Flare" },
     AnimationOption { id: "anna_williams", name: "Anna Williams" },
     AnimationOption { id: "nina_williams", name: "Nina Williams" },
@@ -57,15 +63,20 @@ pub enum RenderSurface {
     Floating,
 }
 
-/// Returns the canonical animation ID, falling back to `"cassette"` for unknown values.
+fn character_id(id: &str) -> Option<&'static str> {
+    let trimmed = id.trim();
+    DANCERS.iter().find(|d| d.id.eq_ignore_ascii_case(trimmed)).map(|d| d.id)
+}
+
+/// Returns the canonical animation ID, migrating old individual dancer IDs to `"dancer"`
+/// and falling back to `"cassette"` for unknown values.
 pub fn sanitize_animation(id: &str) -> &'static str {
     let trimmed = id.trim();
-    for opt in ANIMATION_OPTIONS {
-        if opt.id.eq_ignore_ascii_case(trimmed) {
-            return opt.id;
-        }
+    if trimmed.eq_ignore_ascii_case(DANCER_ID) || character_id(trimmed).is_some() {
+        DANCER_ID
+    } else {
+        CASSETTE_ID
     }
-    CASSETTE_ID
 }
 
 /// Human-readable display name for an animation ID.
@@ -79,7 +90,23 @@ pub fn display_name(id: &str) -> &'static str {
     "Cassette"
 }
 
-/// True when the selected animation is one of the 9 dancers (not `"cassette"`).
+/// Dancer for a track content hash. Uses its own salt, independent of the cassette model and colours.
+pub fn dancer_for_hash(h: u64) -> &'static str {
+    let mixed = crate::ui::cassette::splitmix64_finalize(h ^ 0x4C8F_27B1_E963_0A5D);
+    DANCERS[((mixed >> 36) % DANCERS.len() as u64) as usize].id
+}
+
+/// Dancer for the current track, or the first dancer when no track is loaded.
+pub fn dancer_for_track(hash: Option<u64>) -> &'static str {
+    hash.map(dancer_for_hash).unwrap_or(DANCERS[0].id)
+}
+
+/// Character name shown in the Settings preview.
+pub fn character_name(id: &str) -> &'static str {
+    DANCERS.iter().find(|d| d.id == id).map(|d| d.name).unwrap_or("Dancer")
+}
+
+/// True when the selected animation is the dancers option (not "cassette").
 pub fn is_dancer(id: &str) -> bool {
     sanitize_animation(id) != CASSETTE_ID
 }
@@ -132,7 +159,7 @@ macro_rules! dancer_frames {
 
 /// Returns the embedded PNG bytes for the small preview image of a dancer.
 pub fn embedded_preview_bytes(id: &str) -> Option<&'static [u8]> {
-    match sanitize_animation(id) {
+    match character_id(id).unwrap_or(CASSETTE_ID) {
         "tyris_flare" => Some(include_bytes!("../../assets/dancers/tyris_flare/preview.png")),
         "anna_williams" => Some(include_bytes!("../../assets/dancers/anna_williams/preview.png")),
         "nina_williams" => Some(include_bytes!("../../assets/dancers/nina_williams/preview.png")),
@@ -148,7 +175,7 @@ pub fn embedded_preview_bytes(id: &str) -> Option<&'static [u8]> {
 
 /// Returns the 30 embedded PNG frame byte slices for a dancer.
 pub fn embedded_frame_bytes(id: &str) -> Option<&'static [&'static [u8]; FRAME_COUNT]> {
-    match sanitize_animation(id) {
+    match character_id(id).unwrap_or(CASSETTE_ID) {
         "tyris_flare" => Some(dancer_frames!("tyris_flare")),
         "anna_williams" => Some(dancer_frames!("anna_williams")),
         "nina_williams" => Some(dancer_frames!("nina_williams")),
@@ -331,11 +358,29 @@ pub fn ground_shadow_bgra(w: u32, h: u32) -> Vec<u8> {
 pub const GROUND_SHADOW_W: u32 = 256;
 pub const GROUND_SHADOW_H: u32 = 64;
 
+/// Decodes the 30 frames of one dancer. Intended for a background executor.
+pub fn decode_dancer(id: &str) -> Vec<Arc<RenderImage>> {
+    let Some(raw_frames) = embedded_frame_bytes(id) else {
+        return Vec::new();
+    };
+    let mut decoded = Vec::with_capacity(FRAME_COUNT);
+    for bytes in raw_frames {
+        match decode_png_premultiplied_bgra(bytes) {
+            Ok((w, h, bgra)) => decoded.push(bgra_to_render_image(w, h, bgra)),
+            Err(_) => return Vec::new(),
+        }
+    }
+    decoded
+}
+
 /// Lazy single-dancer frame cache + speed-scaled continuous phase animator.
 #[derive(Default)]
 pub struct DancerWidget {
     loaded_id: Option<&'static str>,
     frames: Vec<Arc<RenderImage>>,
+    desired: Option<&'static str>,
+    decoding: Option<&'static str>,
+    failed: Option<&'static str>,
     preview_id: Option<&'static str>,
     preview: Option<Arc<RenderImage>>,
     ground_shadow: Option<Arc<RenderImage>>,
@@ -345,50 +390,86 @@ pub struct DancerWidget {
 
 impl DancerWidget {
     /// Lazily decodes ONLY the requested dancer's 30 frames, evicting the previous dancer's frames.
-    /// Returns any evicted `RenderImage`s so the caller can release them via `cx.drop_image`.
+    #[cfg(test)]
     pub fn ensure_loaded(&mut self, id: &str) -> Vec<Arc<RenderImage>> {
-        let canon = sanitize_animation(id);
-        if canon == CASSETTE_ID {
-            self.loaded_id = None;
-            return std::mem::take(&mut self.frames);
-        }
+        let Some(canon) = character_id(id) else {
+            return self.unload_frames();
+        };
         if self.loaded_id == Some(canon) && self.frames.len() == FRAME_COUNT {
             return Vec::new();
         }
         let evicted = std::mem::take(&mut self.frames);
-        if let Some(raw_frames) = embedded_frame_bytes(canon) {
-            let mut decoded = Vec::with_capacity(FRAME_COUNT);
-            for bytes in raw_frames {
-                if let Ok((w, h, bgra)) = decode_png_premultiplied_bgra(bytes) {
-                    decoded.push(bgra_to_render_image(w, h, bgra));
-                }
-            }
-            if decoded.len() == FRAME_COUNT {
-                self.frames = decoded;
-                self.loaded_id = Some(canon);
-            } else {
-                self.loaded_id = None;
-            }
+        let decoded = decode_dancer(canon);
+        if decoded.len() == FRAME_COUNT {
+            self.frames = decoded;
+            self.loaded_id = Some(canon);
         } else {
             self.loaded_id = None;
         }
         evicted
     }
 
+    /// Requests background decoding of the requested dancer.
+    /// Keeps only the previously visible frame while waiting and runs at most one decode at a time.
+    pub fn request_load(&mut self, id: &'static str) -> (Vec<Arc<RenderImage>>, Option<&'static str>) {
+        let Some(canon) = character_id(id) else {
+            return (self.unload_frames(), None);
+        };
+        if self.desired != Some(canon) {
+            self.failed = None;
+        }
+        self.desired = Some(canon);
+        if self.loaded_id == Some(canon) && self.frames.len() == FRAME_COUNT {
+            return (Vec::new(), None);
+        }
+        let mut evicted = Vec::new();
+        if self.frames.len() > 1 {
+            let index = self.frame_index().min(self.frames.len() - 1);
+            let kept = self.frames.swap_remove(index);
+            evicted = std::mem::replace(&mut self.frames, vec![kept]);
+        }
+        self.loaded_id = None;
+        if self.decoding.is_none() && self.failed != Some(canon) {
+            self.decoding = Some(canon);
+            return (evicted, Some(canon));
+        }
+        (evicted, None)
+    }
+
+    /// Installs a completed background decode if it is still wanted; returns images to release.
+    pub fn finish_load(&mut self, id: &'static str, decoded: Vec<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
+        self.decoding = None;
+        if self.desired != Some(id) {
+            return decoded;
+        }
+        if decoded.len() == FRAME_COUNT {
+            self.loaded_id = Some(id);
+            self.failed = None;
+            std::mem::replace(&mut self.frames, decoded)
+        } else {
+            self.failed = Some(id);
+            let mut evicted = std::mem::take(&mut self.frames);
+            self.loaded_id = None;
+            evicted.extend(decoded);
+            evicted
+        }
+    }
+
     /// Evicts all decoded full-size frames (e.g. when returning to track list or cassette).
     pub fn unload_frames(&mut self) -> Vec<Arc<RenderImage>> {
         self.loaded_id = None;
+        self.desired = None;
+        self.failed = None;
         std::mem::take(&mut self.frames)
     }
 
     /// Lazily decodes the small `96x89` Settings preview for `id`.
     /// Returns any evicted previous preview image so the caller can release it via `cx.drop_image`.
     pub fn ensure_preview(&mut self, id: &str) -> Option<Arc<RenderImage>> {
-        let canon = sanitize_animation(id);
-        if canon == CASSETTE_ID {
+        let Some(canon) = character_id(id) else {
             self.preview_id = None;
             return self.preview.take();
-        }
+        };
         if self.preview_id == Some(canon) && self.preview.is_some() {
             return None;
         }
@@ -480,9 +561,14 @@ mod tests {
 
     #[test]
     fn registry_contains_cassette_and_all_nine_dancers_with_embedded_assets() {
-        assert_eq!(ANIMATION_OPTIONS.len(), 10);
-        assert_eq!(ANIMATION_OPTIONS[0].id, "cassette");
-        assert_eq!(ANIMATION_OPTIONS[0].name, "Cassette");
+        assert_eq!(
+            ANIMATION_OPTIONS,
+            &[
+                AnimationOption { id: "cassette", name: "Cassette" },
+                AnimationOption { id: "dancer", name: "Dancer" },
+            ]
+        );
+        assert_eq!(DANCERS.len(), 9);
         assert!(!is_dancer("cassette"));
         assert!(embedded_preview_bytes("cassette").is_none());
         assert!(embedded_frame_bytes("cassette").is_none());
@@ -499,8 +585,9 @@ mod tests {
             ("nina_bikini", "Nina Bikini"),
         ];
         for (id, name) in expected {
-            assert_eq!(sanitize_animation(id), id);
-            assert_eq!(display_name(id), name);
+            assert_eq!(sanitize_animation(id), "dancer");
+            assert_eq!(display_name(id), "Dancer");
+            assert_eq!(character_name(id), name);
             assert!(is_dancer(id));
             let preview = embedded_preview_bytes(id).expect("preview embedded");
             assert!(preview.starts_with(b"\x89PNG"), "{id} preview must be PNG");
@@ -586,6 +673,79 @@ mod tests {
         let evicted2 = w.ensure_loaded("cassette");
         assert_eq!(evicted2.len(), FRAME_COUNT);
         assert_eq!(w.loaded_id(), None);
+        assert!(w.current_image().is_none());
+    }
+
+    #[test]
+    fn content_hash_picks_a_deterministic_dancer_and_reaches_all_nine() {
+        let dir = std::env::temp_dir().join(format!("1by1-dancer-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..200 {
+            let path = dir.join(format!("{i}.mp3"));
+            let copy = dir.join(format!("copy-{i}.mp3"));
+            let bytes = format!("dancer track content {i}");
+            std::fs::write(&path, bytes.as_bytes()).unwrap();
+            std::fs::write(&copy, bytes.as_bytes()).unwrap();
+            let mut cassette = crate::ui::cassette::CassetteWidget::default();
+            cassette.sync_track(Some(&path));
+            let h = crate::ui::cassette::track_content_hash(&path);
+            assert_eq!(cassette.current_content_hash(), Some(h));
+            let picked = dancer_for_track(cassette.current_content_hash());
+            assert_eq!(picked, dancer_for_hash(h));
+            assert_eq!(picked, dancer_for_hash(crate::ui::cassette::track_content_hash(&copy)));
+            seen.insert(picked);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_file(&copy).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(seen.len(), 9);
+        assert_eq!(dancer_for_track(None), "tyris_flare");
+
+        // The dancer choice is independent of the cassette shell model.
+        let mut pairs = std::collections::HashSet::new();
+        for i in 0..1000 {
+            let h = crate::ui::cassette::track_color_hash(&format!("track-{i}.mp3"));
+            pairs.insert((crate::ui::cassette::model_for_hash(h).index(), dancer_for_hash(h)));
+        }
+        assert_eq!(pairs.len(), 8 * 9);
+    }
+
+    #[test]
+    fn background_switching_keeps_one_previous_frame_and_discards_stale_results() {
+        let mut w = DancerWidget::default();
+        let fake = || {
+            (0..FRAME_COUNT)
+                .map(|_| bgra_to_render_image(1, 1, vec![0, 0, 0, 0]))
+                .collect::<Vec<_>>()
+        };
+        let (evicted, req) = w.request_load("catalina");
+        assert!(evicted.is_empty());
+        assert_eq!(req, Some("catalina"));
+        assert!(w.current_image().is_none());
+        assert_eq!(w.request_load("catalina").1, None);
+        assert!(w.finish_load("catalina", fake()).is_empty());
+        assert_eq!(w.loaded_id(), Some("catalina"));
+        let previous = w.current_image().unwrap();
+
+        let (evicted, req) = w.request_load("lara_croft");
+        assert_eq!(evicted.len(), FRAME_COUNT - 1);
+        assert_eq!(req, Some("lara_croft"));
+        assert_eq!(w.frames.len(), 1);
+        assert!(Arc::ptr_eq(&previous, &w.current_image().unwrap()));
+
+        // Rapid track changes do not start parallel decodes.
+        assert_eq!(w.request_load("nina_bikini").1, None);
+        assert_eq!(w.finish_load("lara_croft", fake()).len(), FRAME_COUNT);
+        assert!(Arc::ptr_eq(&previous, &w.current_image().unwrap()));
+        assert_eq!(w.request_load("nina_bikini").1, Some("nina_bikini"));
+        assert_eq!(w.finish_load("nina_bikini", fake()).len(), 1);
+        assert_eq!(w.loaded_id(), Some("nina_bikini"));
+        assert_eq!(w.frames.len(), FRAME_COUNT);
+
+        assert_eq!(w.request_load("catalina").1, Some("catalina"));
+        assert_eq!(w.unload_frames().len(), 1);
+        assert_eq!(w.finish_load("catalina", fake()).len(), FRAME_COUNT);
         assert!(w.current_image().is_none());
     }
 

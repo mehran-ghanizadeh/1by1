@@ -5,6 +5,29 @@ All notable changes to [1by1](https://github.com/mehran-ghanizadeh/1by1) are doc
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Dates are the GitHub release publication dates (Asia/Dubai, UTC+4).
 
+## [v1.0.11] - 2026-12-29
+
+### Added
+
+- Windows and Visual Studio: The animation preview now shows the current track's dancer with the caption "Changes with each track".
+
+### Changed
+
+- Windows, Visual Studio, and Android: The `Settings -> Display -> Animation` dropdown now offers only `Cassette` and `Dancer`. `Dancer` selects one of the 9 dancers per track from a salted hash of the track content, independently of the cassette shell model, consistent with per-track cassette selection.
+- Windows, Visual Studio, and Android: Previously saved individual-dancer settings automatically migrate to `Dancer`.
+- Windows and Visual Studio: Dancer animations are decoded lazily in the background, loading only the selected dancer when needed.
+- Android: Version updated to 1.0.26 (versionCode 28).
+
+### Fixed
+
+- Android: Fixed dancers appearing half outside the frame and stretched. The full 576x532 frame is now centered and scaled uniformly to fit, with the feet and shadow at the bottom of the stage, above the seek slider.
+
+### Release assets
+
+- `1by1.exe` — Windows standalone
+- `1by1.apk` — Android v1.0.26
+- `1by1.vsix` — Visual Studio 2022 / VS 18 Insiders
+
 ## [v1.0.10] - 2026-12-28
 
 ### Added
@@ -180,6 +203,7 @@ Initial release of **1by1**, a fast, lightweight folder-based audio player for W
 - 13 themes, English and Persian fonts, and UI zoom.
 - Windows SMTC and taskbar controls; Android Auto and Open-with support.
 
+[v1.0.11]: https://github.com/mehran-ghanizadeh/1by1/releases/tag/v1.0.11
 [v1.0.10]: https://github.com/mehran-ghanizadeh/1by1/releases/tag/v1.0.10
 [v1.0.9]: https://github.com/mehran-ghanizadeh/1by1/releases/tag/v1.0.9
 [v1.0.8]: https://github.com/mehran-ghanizadeh/1by1/releases/tag/v1.0.8

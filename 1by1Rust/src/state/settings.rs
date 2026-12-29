@@ -117,7 +117,7 @@ pub struct Settings {
     /// Width of the category sidebar on the Settings page, in rem (so it scales with UI zoom).
     #[serde(default = "default_settings_sidebar_width")]
     pub settings_sidebar_width: f32,
-    /// Player animation selection ("cassette" or one of the 9 embedded dancer IDs).
+    /// Player animation selection ("cassette" or "dancer"). Legacy individual dancer IDs migrate to "dancer".
     #[serde(default = "default_animation")]
     pub animation: String,
 }
@@ -711,16 +711,39 @@ mod list_item_height_tests {
 
     #[test]
     fn animation_setting_round_trips_and_old_files_default_to_cassette() {
-        let s = Settings { animation: "tyris_flare".into(), ..Settings::default() };
+        let s = Settings { animation: "dancer".into(), ..Settings::default() };
         let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains(r#""animation":"tyris_flare""#));
+        assert!(json.contains(r#""animation":"dancer""#));
         let back: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.animation, "tyris_flare");
+        assert_eq!(back.animation, "dancer");
         // Older settings.json without the animation key defaults to "cassette".
         let old: Settings = serde_json::from_str(r#"{ "volume": 0.5, "theme": "Dark" }"#).unwrap();
         assert_eq!(old.animation, "cassette");
         // Invalid animation names sanitize safely to "cassette".
         let bad: Settings = serde_json::from_str::<Settings>(r#"{ "animation": "nonexistent" }"#).unwrap().sanitized();
         assert_eq!(bad.animation, "cassette");
+    }
+
+    #[test]
+    fn loading_legacy_individual_dancers_migrates_all_nine_to_dancer() {
+        let dir = std::env::temp_dir().join(format!("1by1-dancer-migration-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for legacy in [
+            "tyris_flare", "anna_williams", "nina_williams", "julia_chang", "lara_croft",
+            "christie_monteiro", "catalina", "katarina_alves", "nina_bikini",
+        ] {
+            std::fs::write(&path, format!(r#"{{"animation":"{legacy}","volume":0.3}}"#)).unwrap();
+            let loaded = Settings::load_from(&path);
+            assert_eq!(loaded.animation, "dancer", "{legacy}");
+            assert_eq!(loaded.volume, 0.3);
+            let upper = format!(" {} ", legacy.to_uppercase());
+            assert_eq!(crate::ui::dancer::sanitize_animation(&upper), "dancer");
+        }
+        for (saved, expected) in [("cassette", "cassette"), ("dancer", "dancer"), (" DANCER ", "dancer")] {
+            std::fs::write(&path, format!(r#"{{"animation":"{saved}"}}"#)).unwrap();
+            assert_eq!(Settings::load_from(&path).animation, expected);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

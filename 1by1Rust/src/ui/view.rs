@@ -1208,7 +1208,8 @@ impl PlayerView {
 
         let mut section = div().flex().flex_col().gap(rems(0.375)).w_full().child(dropdown_wrap);
 
-        const PREVIEW_DESC: &str = "Shown in expanded and floating views · mini list & taskbar keep cassette";
+        const PREVIEW_DESC: &str = "Changes with each track · mini list & taskbar keep cassette";
+        let preview_name = dancer::character_name(dancer::dancer_for_track(self.cassette.current_content_hash()));
         // Small preview directly underneath the dropdown when a dancer is selected.
         if dancer::is_dancer(current_id) {
             if let Some(preview_img) = self.dancer.preview_image() {
@@ -1250,7 +1251,7 @@ impl PlayerView {
                                         .truncate()
                                         .text_size(rems(0.8125))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(current_name),
+                                        .child(preview_name),
                                 )
                                 .child(
                                     div()
@@ -1263,7 +1264,7 @@ impl PlayerView {
                                 )
                                 .tooltip({
                                     let tip_theme = t;
-                                    let tip: SharedString = format!("{current_name} — {PREVIEW_DESC}").into();
+                                    let tip: SharedString = format!("{preview_name} — {PREVIEW_DESC}").into();
                                     move |_, cx| {
                                         let text = tip.clone();
                                         cx.new(|_| TitlebarTooltip { text, theme: tip_theme }).into()
@@ -4270,12 +4271,29 @@ impl PlayerView {
         self.cassette.advance_with_speed(motion, now, speed);
         self.sync_cassette_overlay(window, cx);
 
-        // Lazily load ONLY the active dancer's 30 frames when expanded/floating view needs it,
-        // and evict previous frames immediately to keep RAM tiny.
+        // Lazily decode ONLY the current track's dancer off the UI thread.
+        // The previous visible frame (or the cassette) remains until the new dancer is ready.
+        let current_dancer = crate::ui::dancer::dancer_for_track(self.cassette.current_content_hash());
         let need_dancer_frames = (self.cassette_expanded || self.floating_cassette)
             && crate::ui::dancer::is_dancer(&self.state.animation);
         let evicted = if need_dancer_frames {
-            self.dancer.ensure_loaded(&self.state.animation)
+            let (evicted, request) = self.dancer.request_load(current_dancer);
+            if let Some(id) = request {
+                cx.spawn(async move |this, cx| {
+                    let decoded = cx
+                        .background_executor()
+                        .spawn(async move { crate::ui::dancer::decode_dancer(id) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        for old in this.dancer.finish_load(id, decoded) {
+                            cx.drop_image(old, None);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            evicted
         } else {
             self.dancer.unload_frames()
         };
@@ -4283,7 +4301,9 @@ impl PlayerView {
             cx.drop_image(old, None);
         }
         if self.settings_open && self.settings_category == SettingsCategory::Display {
-            if let Some(old_preview) = self.dancer.ensure_preview(&self.state.animation) {
+            if let Some(old_preview) = self.dancer.ensure_preview(
+                if crate::ui::dancer::is_dancer(&self.state.animation) { current_dancer } else { crate::ui::dancer::CASSETTE_ID },
+            ) {
                 cx.drop_image(old_preview, None);
             }
         }
@@ -4324,7 +4344,8 @@ impl PlayerView {
         // stole time from scrolling while music played.
         let dancer = crate::ui::dancer::is_dancer(&self.state.animation);
         let need_mini = !self.cassette_expanded && !self.floating_cassette;
-        let need_cassette_stage = !dancer && (self.cassette_expanded || self.floating_cassette);
+        let need_cassette_stage = (!dancer || self.dancer.current_image().is_none())
+            && (self.cassette_expanded || self.floating_cassette);
         let vp = window.viewport_size();
         let floating_compact = self.floating_cassette
             && crate::ui::cassette::floating_cassette_rect(vp.width.into(), vp.height.into()).w <= 360.0;
@@ -4445,7 +4466,9 @@ impl PlayerView {
             .size_full(),
         );
 
-        if crate::ui::dancer::stage_uses_dancer(&self.state.animation, crate::ui::dancer::RenderSurface::Expanded) {
+        if crate::ui::dancer::stage_uses_dancer(&self.state.animation, crate::ui::dancer::RenderSurface::Expanded)
+            && self.dancer.current_image().is_some()
+        {
             let layout = crate::ui::dancer::dancer_stage_layout(avail_w, avail_h);
             let drect = layout.dancer;
             if drect.w > 0.0 {
@@ -4723,7 +4746,7 @@ impl PlayerView {
             if use_dancer {
                 let drect = dancer_layout.dancer;
                 if drect.w > 0.0 {
-                    if let Some(shadow) = self.dancer.ground_shadow_image() {
+                    if let Some(shadow) = self.dancer.ground_shadow_image().filter(|_| self.dancer.current_image().is_some()) {
                         let sh = dancer_layout.shadow;
                         cassette_box = cassette_box.child(
                             img(shadow)
@@ -4746,6 +4769,22 @@ impl PlayerView {
                                 .child(
                                     img(frame_img)
                                         .id("dancer-floating-image")
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                ),
+                        );
+                    } else if let Some(fallback) = self.cassette.current_image() {
+                        // First load: show the cassette until the dancer has been decoded.
+                        cassette_box = cassette_box.child(
+                            div()
+                                .absolute()
+                                .left(px(drect.x))
+                                .top(px(drect.y))
+                                .w(px(drect.w))
+                                .h(px(drect.h))
+                                .child(
+                                    img(fallback)
+                                        .id("dancer-floating-fallback")
                                         .size_full()
                                         .object_fit(gpui::ObjectFit::Contain),
                                 ),

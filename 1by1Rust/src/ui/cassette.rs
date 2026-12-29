@@ -338,7 +338,7 @@ fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-fn splitmix64_finalize(mut h: u64) -> u64 {
+pub(crate) fn splitmix64_finalize(mut h: u64) -> u64 {
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58476d1ce4e5b9);
     h ^= h >> 27;
@@ -397,6 +397,7 @@ pub fn random_shell_for_track(path: &Path, _counter: u64, _previous: Option<Cass
 }
 
 /// Deterministic cassette look (shell, label, tape) derived from the track's content hash.
+#[cfg(test)]
 pub fn look_for_track(path: &Path) -> CassetteLook {
     look_for_hash(track_content_hash(path))
 }
@@ -670,6 +671,8 @@ pub struct CassetteWidget {
     mini_images: Vec<Arc<RenderImage>>,
     /// Path of the track the current hue belongs to.
     track: Option<std::path::PathBuf>,
+    /// Content hash of the currently loaded track, shared with the dancer selection.
+    content_hash: Option<u64>,
     hue: Option<LabelStyle>,
     loads: u64,
     frame: usize,
@@ -697,6 +700,7 @@ impl Default for CassetteWidget {
             compact_images: Vec::new(),
             mini_images: Vec::new(),
             track: None,
+            content_hash: None,
             hue: None,
             loads: 0,
             frame: 0,
@@ -771,7 +775,9 @@ impl CassetteWidget {
         match path {
             Some(p) if self.track.as_deref() != Some(p) => {
                 self.loads += 1;
-                let look = look_for_track(p);
+                let hash = track_content_hash(p);
+                self.content_hash = Some(hash);
+                let look = look_for_hash(hash);
                 self.hue = look.label;
                 self.shell = look.shell;
                 self.tape = look.tape;
@@ -784,10 +790,16 @@ impl CassetteWidget {
             // the same file later counts as a new load.
             None => {
                 self.track = None;
+                self.content_hash = None;
                 None
             }
             _ => None,
         }
+    }
+
+    /// Content hash already computed for the loaded track.
+    pub fn current_content_hash(&self) -> Option<u64> {
+        self.content_hash
     }
 
     /// Advances the animation according to playback state at 1.0x speed. Returns true if the frame changed.
