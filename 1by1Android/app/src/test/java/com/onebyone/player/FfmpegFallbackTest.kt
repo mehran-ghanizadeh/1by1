@@ -1,4 +1,4 @@
-﻿package com.onebyone.player
+package com.onebyone.player
 
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.extractor.mp3.Mp3Extractor
@@ -69,7 +69,7 @@ class FfmpegFallbackTest {
     fun playbackServiceUsesFallbackRendererAndTolerantExtractors() {
         val src = File(appDir(), "src/main/java/com/onebyone/player/audio/PlaybackService.kt").readText()
         assertTrue(src.contains("setExtensionRendererMode(TolerantPlayback.EXTENSION_RENDERER_MODE)"))
-        assertTrue(src.contains("DefaultMediaSourceFactory(midiDataSourceFactory, TolerantPlayback.createExtractorsFactory())"))
+        assertTrue(src.contains("DefaultMediaSourceFactory(midiDataSourceFactory, TolerantPlayback.createSafeExtractorsFactory())"))
         assertTrue(src.contains("SpeedPitchThenEqProcessorChain(eqProcessor)"))
     }
 

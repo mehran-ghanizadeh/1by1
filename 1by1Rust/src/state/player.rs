@@ -130,6 +130,7 @@ pub struct PlayerState {
     pub window_mode: super::settings::WindowMode,
     pub window_rect: Option<crate::platform::SavedWindowRect>,
     pub floating_rect: Option<crate::platform::SavedWindowRect>,
+    pub window_maximized: bool,
     pub last_track: String,
     pub last_position_ms: u64,
     /// Height of the track/folder list rows, as a percentage of the default (70..=160).
@@ -191,6 +192,7 @@ impl PlayerState {
             window_mode: super::settings::WindowMode::from_setting(&settings.window_mode),
             window_rect: settings.saved_window_rect(),
             floating_rect: settings.saved_floating_rect(),
+            window_maximized: settings.window_maximized,
             last_track: settings.last_track.clone(),
             last_position_ms: settings.last_position_ms,
             list_item_height_pct: super::settings::clamp_list_item_height_pct(settings.list_item_height_pct),
@@ -1142,12 +1144,40 @@ impl PlayerState {
     }
 
     /// Updates saved window/floating rects and playback track/position, persisting only when changed.
+    pub fn record_window_geometry(
+        &mut self,
+        floating: bool,
+        current: Option<crate::platform::SavedWindowRect>,
+        maximized: bool,
+    ) {
+        if floating {
+            self.sync_session_inner(None, current, None);
+        } else {
+            self.sync_session_inner(current, None, current.map(|_| maximized));
+        }
+    }
+
     pub fn sync_persisted_session(
         &mut self,
         normal_rect: Option<crate::platform::SavedWindowRect>,
         floating_rect: Option<crate::platform::SavedWindowRect>,
     ) {
+        self.sync_session_inner(normal_rect, floating_rect, None);
+    }
+
+    fn sync_session_inner(
+        &mut self,
+        normal_rect: Option<crate::platform::SavedWindowRect>,
+        floating_rect: Option<crate::platform::SavedWindowRect>,
+        maximized: Option<bool>,
+    ) {
         let mut changed = false;
+        if let Some(m) = maximized {
+            if self.window_maximized != m {
+                self.window_maximized = m;
+                changed = true;
+            }
+        }
         if let Some(r) = normal_rect {
             if self.window_rect != Some(r) {
                 self.window_rect = Some(r);
@@ -1252,6 +1282,7 @@ impl PlayerState {
             floating_y: self.floating_rect.map(|r| r.y),
             floating_width: self.floating_rect.map(|r| r.width),
             floating_height: self.floating_rect.map(|r| r.height),
+            window_maximized: self.window_maximized,
             last_track: self.last_track.clone(),
             last_position_ms: self.last_position_ms,
             list_item_height_pct: self.list_item_height_pct,
@@ -1814,5 +1845,48 @@ mod tests {
                 assert_eq!(now.last().unwrap(), expected, "Prev step {step} did not follow played shuffle order");
             }
         }
+    }
+
+    #[test]
+    fn normal_and_floating_window_geometry_persist_independently() {
+        use crate::platform::{SavedWindowRect as R, geometry};
+        use crate::state::settings::WindowMode;
+        let f = Fixture::new("window-geometry");
+        let path = f.dir.join("settings.json");
+        let normal = R { x: 120, y: 80, width: 640, height: 700 };
+        let changed_normal = R { x: 200, y: 100, width: 800, height: 600 };
+        let floating = R { x: 700, y: 300, width: 320, height: 220 };
+
+        {
+            let mut s = f.state(Default::default());
+            assert_eq!(s.floating_rect, None);
+            s.record_window_geometry(false, Some(normal), true);
+            s.set_window_mode(WindowMode::FloatingCassette);
+            let first = geometry::floating_entry(normal, s.floating_rect, 0.5, 1.0, 160, 1200, None);
+            assert_eq!((first.width, first.height), (160, 320));
+            s.record_window_geometry(true, Some(first), false);
+            s.record_window_geometry(true, Some(floating), false);
+            s.record_window_geometry(true, None, false);
+        }
+
+        let saved = Settings::load_from(&path);
+        let mut s = PlayerState::new(
+            Box::new(LocalFolderSource::new()),
+            Box::new(FakeHandle(Default::default())),
+            saved,
+            path.clone(),
+        );
+        assert_eq!(s.window_mode, WindowMode::FloatingCassette);
+        assert_eq!(s.floating_rect, Some(floating));
+        assert_eq!(s.window_rect, Some(normal));
+        assert!(s.window_maximized);
+
+        s.set_window_mode(WindowMode::ExpandedCassette);
+        assert_eq!(geometry::normal_exit(s.window_rect.unwrap(), None), normal);
+        s.record_window_geometry(false, Some(changed_normal), false);
+        let again = Settings::load_from(&path);
+        assert_eq!(again.saved_window_rect(), Some(changed_normal));
+        assert!(!again.window_maximized);
+        assert_eq!(again.saved_floating_rect(), Some(floating));
     }
 }

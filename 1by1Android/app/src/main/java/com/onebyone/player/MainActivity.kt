@@ -451,7 +451,20 @@ class MainActivity : ComponentActivity() {
     private fun openTrackDetails(track: TrackItem) {
         lifecycleScope.launch {
             val details = withContext(Dispatchers.IO) {
-                AudioTagReader.readFullDetails(this@MainActivity, track)
+                try {
+                    AudioTagReader.readFullDetails(this@MainActivity, track)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    com.onebyone.player.model.TrackDetails(
+                        displayName = track.displayName,
+                        extension = track.extension,
+                        durationMs = com.onebyone.player.model.SafeAudio.duration(track.durationMs),
+                        sizeBytes = track.sizeBytes,
+                        filePath = track.filePath,
+                        uri = track.uri,
+                    )
+                }
             }
             activeTrackDetailsState = details
         }
@@ -527,8 +540,14 @@ class MainActivity : ComponentActivity() {
 
     private fun enrichIncoming(track: TrackItem) {
         lifecycleScope.launch {
-            val enriched = folderRepository.enrichTrackMetadata(track)
-            playerController.updateTrackMetadataInQueue(enriched)
+            try {
+                val enriched = folderRepository.enrichTrackMetadata(track)
+                playerController.updateTrackMetadataInQueue(enriched)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                android.util.Log.w("1by1", "Unable to read track metadata", e)
+            }
         }
     }
 
@@ -564,14 +583,20 @@ class MainActivity : ComponentActivity() {
         metadataJob = lifecycleScope.launch {
             val mutable = scan.tracks.toMutableList()
             for (i in mutable.indices) {
+              try {
                 val item = mutable[i]
-                if (item.durationMs > 0L && item.bitrateKbps > 0 && item.artist.isNotEmpty()) continue
+                if (com.onebyone.player.model.SafeAudio.duration(item.durationMs) > 0L && item.bitrateKbps > 0 && item.artist.isNotEmpty()) continue
                 val enriched = folderRepository.enrichTrackMetadata(item)
                 if (enriched != item && scanResultState.currentPathOrUri == currentFolder) {
                     mutable[i] = enriched
                     scanResultState = scanResultState.copy(tracks = mutable.toList())
                     playerController.updateTrackMetadataInQueue(enriched)
                 }
+              } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+              } catch (e: Throwable) {
+                android.util.Log.w("1by1", "Unable to read track metadata", e)
+              }
             }
         }
     }

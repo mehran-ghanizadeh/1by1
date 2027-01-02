@@ -104,6 +104,9 @@ pub struct Settings {
     pub floating_width: Option<i32>,
     #[serde(default)]
     pub floating_height: Option<i32>,
+    /// Whether the normal window is maximized; window_* then holds its restored rectangle.
+    #[serde(default)]
+    pub window_maximized: bool,
     /// Last loaded/playing audio file path (restored paused at last_position_ms on next launch).
     #[serde(default)]
     pub last_track: String,
@@ -230,6 +233,7 @@ impl Default for Settings {
             floating_y: None,
             floating_width: None,
             floating_height: None,
+            window_maximized: false,
             last_track: String::new(),
             last_position_ms: 0,
             list_item_height_pct: default_list_item_height_pct(),
@@ -263,6 +267,23 @@ impl Settings {
             width: self.floating_width.filter(|&w| w > 0)?,
             height: self.floating_height.filter(|&h| h > 0)?,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_normal_geometry(&mut self, r: crate::platform::SavedWindowRect, maximized: bool) {
+        self.window_x = Some(r.x);
+        self.window_y = Some(r.y);
+        self.window_width = Some(r.width);
+        self.window_height = Some(r.height);
+        self.window_maximized = maximized;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_floating_geometry(&mut self, r: crate::platform::SavedWindowRect) {
+        self.floating_x = Some(r.x);
+        self.floating_y = Some(r.y);
+        self.floating_width = Some(r.width);
+        self.floating_height = Some(r.height);
     }
 
     pub fn sanitized(mut self) -> Self {

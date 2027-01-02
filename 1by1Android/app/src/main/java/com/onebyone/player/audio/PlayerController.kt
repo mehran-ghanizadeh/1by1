@@ -143,10 +143,19 @@ class PlayerController(
         queue = tracks
         val mediaItems = tracks.map { it.toMediaItem() }
         withController { mc ->
-            mc.setMediaItems(mediaItems, safeIdx, 0L)
-            mc.prepare()
-            mc.play()
-            syncCurrentTrackFromPlayer()
+            try {
+                mc.setMediaItems(mediaItems, safeIdx, 0L)
+                mc.prepare()
+                mc.play()
+                syncCurrentTrackFromPlayer()
+            } catch (e: RuntimeException) {
+                android.util.Log.w("1by1", "Unable to start playback", e)
+                runCatching { mc.stop() }
+                _state.update { it.copy(isPlaying = false) }
+                runCatching {
+                    android.widget.Toast.makeText(context, "Unable to play this audio file", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -197,11 +206,14 @@ class PlayerController(
 
     fun next() {
         withController { mc ->
+            val wasIdle = mc.playbackState == Player.STATE_IDLE
             if (mc.hasNextMediaItem()) {
                 mc.seekToNextMediaItem()
+                if (wasIdle) mc.prepare()
                 mc.play()
             } else if (mc.mediaItemCount > 0) {
                 mc.seekTo(0, 0L)
+                if (wasIdle) mc.prepare()
                 mc.play()
             }
         }
@@ -218,11 +230,15 @@ class PlayerController(
                 mc.seekTo(mc.mediaItemCount - 1, 0L)
                 mc.play()
             }
+            if (mc.playerError != null && mc.playbackState == Player.STATE_IDLE && mc.mediaItemCount > 0) {
+                mc.prepare()
+            }
         }
     }
 
     fun seekTo(positionMs: Long) {
-        val safePos = positionMs.coerceAtLeast(0L)
+        val seekDuration = com.onebyone.player.model.SafeAudio.duration(_state.value.durationMs)
+        val safePos = if (seekDuration > 0L) positionMs.coerceIn(0L, seekDuration) else positionMs.coerceAtLeast(0L)
         _state.update { it.copy(positionMs = safePos) }
         withController { mc -> mc.seekTo(safePos) }
     }
@@ -327,7 +343,7 @@ class PlayerController(
             _state.update {
                 it.copy(
                     currentTrack = updated,
-                    durationMs = if (it.durationMs > 0L) it.durationMs else updated.durationMs,
+                    durationMs = com.onebyone.player.model.SafeAudio.firstDuration(it.durationMs, updated.durationMs),
                 )
             }
             refreshNotificationArtwork()
@@ -414,7 +430,12 @@ class PlayerController(
             val position = PlaybackSessionCodec.restorePosition(saved.positionMs, track.durationMs)
             queue = saved.queue
             mc.playWhenReady = false
-            mc.setMediaItems(saved.queue.map { it.toMediaItem() }, index, position)
+            try {
+                mc.setMediaItems(saved.queue.map { it.toMediaItem() }, index, position)
+            } catch (e: RuntimeException) {
+                android.util.Log.w("1by1", "Unable to restore playback", e)
+                return@withController
+            }
             mc.prepare()
             mc.pause()
             _state.update {
@@ -423,7 +444,7 @@ class PlayerController(
                     currentIndex = index,
                     isPlaying = false,
                     positionMs = position,
-                    durationMs = track.durationMs.coerceAtLeast(0L),
+                    durationMs = com.onebyone.player.model.SafeAudio.duration(track.durationMs),
                 )
             }
             lastArtworkTrackId = track.id
@@ -512,7 +533,7 @@ class PlayerController(
         val track = queue.getOrNull(idx)
             ?: trackFromMediaItem(mc.currentMediaItem, mc.duration)
             ?: _state.value.currentTrack
-        val dur = mc.duration.takeIf { it > 0L } ?: track?.durationMs ?: 0L
+        val dur = com.onebyone.player.model.SafeAudio.firstDuration(mc.duration, track?.durationMs)
         val pos = mc.currentPosition.coerceAtLeast(0L)
         _state.update {
             it.copy(
@@ -544,7 +565,7 @@ class PlayerController(
             uri = uriStr,
             displayName = title,
             extension = com.onebyone.player.model.Formatters.fileExtension(title),
-            durationMs = playerDurationMs.coerceAtLeast(0L),
+            durationMs = com.onebyone.player.model.SafeAudio.duration(playerDurationMs),
             filePath = filePath,
             artist = meta.artist?.toString().orEmpty(),
             album = meta.albumTitle?.toString().orEmpty(),
@@ -577,6 +598,7 @@ class PlayerController(
         positionMs: Long,
         durationMs: Long,
     ): ByteArray? = withContext(Dispatchers.Default) {
+      try {
         val settings = app.settingsFlow.value
         val cassetteStyle = app.resolveCassetteStyle(track)
         val systemDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -599,6 +621,11 @@ class PlayerController(
                 artistOverride = details?.artist,
             )
         }
+      } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+      } catch (_: Throwable) {
+        embeddedCover?.takeIf { it.isNotEmpty() }
+      }
     }
 
     private fun pushMetadataToMediaController(track: TrackItem, artworkBytes: ByteArray?) {
@@ -610,7 +637,7 @@ class PlayerController(
                 val updatedItem = currentItem.buildUpon()
                     .setMediaMetadata(buildMediaMetadata(track, artworkBytes))
                     .build()
-                mc.replaceMediaItem(idx, updatedItem)
+                runCatching { mc.replaceMediaItem(idx, updatedItem) }
             }
         }
     }
@@ -622,7 +649,7 @@ class PlayerController(
             while (isActive) {
                 val mc = controller
                 if (mc != null && mc.isPlaying) {
-                    val dur = mc.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                    val dur = com.onebyone.player.model.SafeAudio.firstDuration(mc.duration, _state.value.durationMs, _state.value.currentTrack?.durationMs)
                     _state.update {
                         it.copy(
                             positionMs = mc.currentPosition.coerceAtLeast(0L),

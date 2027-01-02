@@ -1182,6 +1182,7 @@ impl PlayerView {
                                 this.state.set_animation(pick_id);
                                 if this.floating_cassette {
                                     platform::set_floating_aspect_ratio(floating_aspect_for(&this.state.animation));
+                                    this.persist_window_session();
                                 }
                                 this.animation_dropdown_open = false;
                                 cx.stop_propagation();
@@ -3319,11 +3320,15 @@ impl PlayerView {
         if self.is_embedded() {
             return;
         }
-        let cur = platform::current_window_rect();
-        if self.floating_cassette {
-            self.state.sync_persisted_session(None, cur);
+        if !self.icon_applied {
+            // The initial window has not restored the saved session yet.
+            self.state.sync_persisted_session(None, None);
+        } else if self.floating_cassette {
+            self.state.record_window_geometry(true, platform::current_window_rect(), false);
+        } else if let Some((cur, maximized)) = platform::current_normal_window_state() {
+            self.state.record_window_geometry(false, Some(cur), maximized);
         } else {
-            self.state.sync_persisted_session(cur, None);
+            self.state.sync_persisted_session(None, None);
         }
     }
 
@@ -4667,7 +4672,9 @@ impl PlayerView {
             cas::FLOATING_DEFAULT_W,
             cas::FLOATING_MIN_W,
             cas::FLOATING_MAX_W,
+            self.state.floating_rect,
         );
+        self.persist_window_session();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -4685,6 +4692,7 @@ impl PlayerView {
         self.border_applied = None;
         window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
         platform::exit_floating_cassette();
+        self.persist_window_session();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -5168,18 +5176,23 @@ impl Render for PlayerView {
                         WindowMode::Normal => {
                             if let Some(r) = self.state.window_rect {
                                 platform::restore_normal_window_rect(r);
+                                if self.state.window_maximized {
+                                    platform::maximize_normal_window();
+                                }
                             }
                         }
                         WindowMode::ExpandedCassette => {
                             if let Some(r) = self.state.window_rect {
                                 platform::restore_normal_window_rect(r);
+                                if self.state.window_maximized {
+                                    platform::maximize_normal_window();
+                                }
                             }
                             self.cassette_expanded = true;
                             self.cassette_area_bounds.set(Bounds::default());
                         }
                         WindowMode::FloatingCassette => {
                             use crate::ui::cassette as cas;
-                            self.persist_window_session();
                             self.floating_cassette = true;
                             self.sync_window_mode();
                             self.border_applied = None;
@@ -5191,7 +5204,14 @@ impl Render for PlayerView {
                                 cas::FLOATING_MAX_W,
                                 self.state.floating_rect,
                                 self.state.window_rect,
+                                self.state.window_maximized,
                             );
+                            if self.state.window_rect.is_none() {
+                                if let Some((r, maximized)) = platform::current_normal_window_state() {
+                                    self.state.record_window_geometry(false, Some(r), maximized);
+                                }
+                            }
+                            self.persist_window_session();
                         }
                     }
                 }

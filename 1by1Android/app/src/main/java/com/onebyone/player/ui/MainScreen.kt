@@ -250,7 +250,7 @@ fun MainScreen(
     }
 
     val currentArtwork by remember(playbackState) { derivedStateOf { playbackState.value.currentArtwork } }
-    val totalFolderDurationMs = remember(tracks) { tracks.sumOf { it.durationMs.coerceAtLeast(0L) } }
+    val totalFolderDurationMs = remember(tracks) { com.onebyone.player.model.SafeAudio.totalDuration(tracks) }
     val showFastScroller = (folders.size + tracks.size) >= FastScrollerHelpers.MIN_ITEMS_TO_SHOW
     val nowPlayingArtBitmap = remember(currentArtwork) {
         currentArtwork?.let { bytes ->
@@ -574,7 +574,7 @@ fun MainScreen(
                             itemsIndexed(tracks, key = { _, t -> "track:" + t.id }, contentType = { _, _ -> "track" }) { index, track ->
                                 val isActive = cassetteTrack?.id == track.id
                                 val durationLabel = remember(track.durationMs) {
-                                    if (track.durationMs > 0L) Formatters.formatDuration(track.durationMs) else ""
+                                    if (com.onebyone.player.model.SafeAudio.duration(track.durationMs) > 0L) Formatters.formatDuration(track.durationMs) else ""
                                 }
                                 val rowClick = remember(index, onTrackClick) { { onTrackClick(index) } }
                                 val rowLongClick = remember(track) { { contextTrack = track } }
@@ -829,8 +829,8 @@ fun MainScreen(
                                 onSeekFinished = {
                                     if (isSeeking) {
                                         isSeeking = false
-                                        val durationF = playbackState.value.durationMs.coerceAtLeast(1L).toFloat()
-                                        onSeekTo((seekPreview * durationF).toLong())
+                                        val seekDuration = com.onebyone.player.model.SafeAudio.duration(playbackState.value.durationMs)
+                                        if (seekDuration > 0L) onSeekTo(com.onebyone.player.model.SafeAudio.seekPosition(seekPreview, seekDuration))
                                     }
                                 },
                             )
@@ -955,14 +955,14 @@ fun MainScreen(
                         ""
                     } else {
                         val countLabel = if (tracks.size == 1) "1 track" else tracks.size.toString() + " tracks"
-                        if (totalFolderDurationMs > 0L) countLabel + " · " + Formatters.formatDuration(totalFolderDurationMs) else countLabel
+                        if (totalFolderDurationMs > 0L) countLabel + " · " + com.onebyone.player.model.SafeAudio.formatTotalDuration(totalFolderDurationMs) else countLabel
                     }
                     val active = cassetteTrack
                     val rightStatus = if (active != null) {
                         Formatters.formatTrackTechInfo(
                             extension = active.extension,
                             bitrateKbps = active.bitrateKbps,
-                            durationMs = durationMsState.takeIf { it > 0L } ?: active.durationMs,
+                            durationMs = com.onebyone.player.model.SafeAudio.firstDuration(durationMsState, active.durationMs),
                         )
                     } else {
                         ""
@@ -1286,9 +1286,9 @@ private fun PlaybackSeekRow(
 ) {
     val palette = LocalOneByOnePalette.current
     val pb = playbackState.value
-    val durationF = pb.durationMs.coerceAtLeast(1L).toFloat()
-    val sliderPos = if (isSeeking) seekPreview else (pb.positionMs.toFloat() / durationF).coerceIn(0f, 1f)
-    val shownMs = if (isSeeking) (seekPreview * durationF).toLong() else pb.positionMs
+    val durationF = com.onebyone.player.model.SafeAudio.duration(pb.durationMs).coerceAtLeast(1L).toFloat()
+    val sliderPos = if (isSeeking) com.onebyone.player.model.SafeAudio.clampProgress(seekPreview) else com.onebyone.player.model.SafeAudio.progress(pb.positionMs, pb.durationMs)
+    val shownMs = if (isSeeking) com.onebyone.player.model.SafeAudio.seekPosition(seekPreview, durationF.let { pb.durationMs }) else pb.positionMs.coerceAtLeast(0L)
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1303,7 +1303,7 @@ private fun PlaybackSeekRow(
             modifier = Modifier.weight(1f),
         )
         Text(
-            text = Formatters.formatDuration(shownMs) + " / " + Formatters.formatDuration(pb.durationMs),
+            text = Formatters.formatDuration(shownMs) + " / " + (if (com.onebyone.player.model.SafeAudio.duration(pb.durationMs) > 0L) Formatters.formatDuration(pb.durationMs) else ""),
             color = palette.fg.copy(alpha = 0.8f),
             fontSize = 12.5.sp,
             maxLines = 1,

@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.onebyone.player.audio.midi.MidiFileParser
 import com.onebyone.player.model.BreadcrumbSegment
+import com.onebyone.player.model.SafeAudio
 import com.onebyone.player.model.FolderItem
 import com.onebyone.player.model.Formatters
 import com.onebyone.player.model.TrackItem
@@ -144,7 +145,7 @@ class FolderRepository(private val context: Context) {
                     uri = Uri.fromFile(file).toString(),
                     displayName = file.name,
                     extension = Formatters.fileExtension(file.name),
-                    durationMs = cached?.durationMs ?: 0L,
+                    durationMs = SafeAudio.duration(cached?.durationMs),
                     bitrateKbps = cached?.bitrateKbps ?: 0,
                     sizeBytes = file.length(),
                     filePath = file.absolutePath,
@@ -229,48 +230,60 @@ class FolderRepository(private val context: Context) {
         if (MidiFileParser.isMidiExtension(track.extension)) {
             return@withContext try {
                 val bytes = if (track.filePath != null) {
-                    File(track.filePath).readBytes()
+                    SafeAudio.readMidiFile(File(track.filePath))
                 } else {
-                    context.contentResolver.openInputStream(Uri.parse(track.uri))?.use { it.readBytes() }
+                    context.contentResolver.openInputStream(Uri.parse(track.uri))?.use { SafeAudio.readBounded(it, SafeAudio.MAX_MIDI_BYTES) }
                 }
                 if (bytes != null) {
                     val durMs = MidiFileParser.probeDurationMs(bytes)
-                    track.copy(durationMs = durMs.takeIf { it > 0L } ?: track.durationMs)
+                    track.copy(durationMs = SafeAudio.firstDuration(durMs, track.durationMs))
                 } else {
                     track
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Throwable) {
-                track
+                track.copy(durationMs = SafeAudio.duration(track.durationMs))
             }
         }
 
-        val retriever = MediaMetadataRetriever()
+        var retriever: MediaMetadataRetriever? = null
         try {
+            retriever = MediaMetadataRetriever()
             if (track.filePath != null) {
                 retriever.setDataSource(track.filePath)
             } else {
                 retriever.setDataSource(context, Uri.parse(track.uri))
             }
-            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: track.durationMs
-            val bps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
+            var durMs = SafeAudio.firstDuration(
+                SafeAudio.parseDuration(AudioMetadataFallback.field(retriever, MediaMetadataRetriever.METADATA_KEY_DURATION)),
+                track.durationMs,
+            )
+            val bps = AudioMetadataFallback.field(retriever, MediaMetadataRetriever.METADATA_KEY_BITRATE)
                 ?.toLongOrNull() ?: 0L
-            val bitrateKbps = if (bps > 0L) (bps / 1000L).toInt() else track.bitrateKbps
-            val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+            val bitrateKbps = SafeAudio.bitrateKbps(bps, track.bitrateKbps)
+            val artist = AudioMetadataFallback.field(retriever, MediaMetadataRetriever.METADATA_KEY_ARTIST)
                 ?.trim()?.takeIf { it.isNotEmpty() } ?: track.artist
-            val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+            val album = AudioMetadataFallback.field(retriever, MediaMetadataRetriever.METADATA_KEY_ALBUM)
                 ?.trim()?.takeIf { it.isNotEmpty() } ?: track.album
+            if (durMs <= 0L) durMs = AudioMetadataFallback.duration(context, track)
             track.copy(
                 durationMs = durMs,
                 bitrateKbps = bitrateKbps,
                 artist = artist,
                 album = album,
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Throwable) {
-            track
+            val known = SafeAudio.duration(track.durationMs)
+            track.copy(
+                durationMs = if (known > 0L) known else AudioMetadataFallback.duration(context, track),
+                bitrateKbps = track.bitrateKbps.coerceAtLeast(0),
+            )
         } finally {
             try {
-                retriever.release()
+                retriever?.release()
             } catch (_: Throwable) {
             }
         }
@@ -420,13 +433,13 @@ class FolderRepository(private val context: Context) {
                 while (cursor.moveToNext()) {
                     if (dataCol < 0) continue
                     val path = cursor.getString(dataCol) ?: continue
-                    val dur = if (durCol >= 0) cursor.getLong(durCol) else 0L
+                    val dur = if (durCol >= 0) SafeAudio.duration(cursor.getLong(durCol)) else 0L
                     val bps = if (bitCol >= 0) cursor.getLong(bitCol) else 0L
                     val artist = if (artistCol >= 0) (cursor.getString(artistCol) ?: "").cleanUnknown() else ""
                     val album = if (albumCol >= 0) (cursor.getString(albumCol) ?: "").cleanUnknown() else ""
                     result[path] = CachedMediaStoreMeta(
                         durationMs = dur,
-                        bitrateKbps = if (bps > 0L) (bps / 1000L).toInt() else 0,
+                        bitrateKbps = SafeAudio.bitrateKbps(bps),
                         artist = artist,
                         album = album,
                     )

@@ -225,6 +225,7 @@ object Formatters {
 
     fun formatDuration(ms: Long): String {
         if (ms <= 0L) return "00:00"
+        if (SafeAudio.duration(ms) == 0L) return ""
         val totalSeconds = ms / 1000L
         val hours = totalSeconds / 3600L
         val minutes = (totalSeconds % 3600L) / 60L
@@ -265,7 +266,7 @@ object Formatters {
         if (bitrateKbps > 0) {
             parts.add("$bitrateKbps kbps")
         }
-        if (durationMs > 0L) {
+        if (SafeAudio.duration(durationMs) > 0L) {
             parts.add(formatDuration(durationMs))
         }
         return parts.joinToString(" · ")

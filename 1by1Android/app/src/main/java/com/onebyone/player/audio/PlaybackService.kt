@@ -52,6 +52,7 @@ class PlaybackService : MediaLibraryService() {
     private var audioRouteMonitor: AudioRouteMonitor? = null
     private var screenReceiverRegistered = false
     private lateinit var folderRepository: FolderRepository
+    private var playbackErrorHandler: PlaybackErrorHandler? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -106,7 +107,7 @@ class PlaybackService : MediaLibraryService() {
         renderersFactory.setExtensionRendererMode(TolerantPlayback.EXTENSION_RENDERER_MODE)
 
         val midiDataSourceFactory = MidiAwareDataSourceFactory(this, app.soundFontManager)
-        val mediaSourceFactory = DefaultMediaSourceFactory(midiDataSourceFactory, TolerantPlayback.createExtractorsFactory())
+        val mediaSourceFactory = DefaultMediaSourceFactory(midiDataSourceFactory, TolerantPlayback.createSafeExtractorsFactory())
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -173,6 +174,8 @@ class PlaybackService : MediaLibraryService() {
         mediaLibrarySession = MediaLibrarySession.Builder(this, ShuffleBagPlayer(player), libraryCallback)
             .setSessionActivity(sessionActivityIntent)
             .build()
+
+        playbackErrorHandler = PlaybackErrorHandler(this, player).also { player.addListener(it) }
 
         // Keep the saved "last track / position" current even while no activity is bound
         // (screen off, app in background), so the next cold launch resumes where the user left off.
@@ -248,6 +251,14 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun persistSession() {
+        try {
+            persistSessionInternal()
+        } catch (e: Throwable) {
+            android.util.Log.w("1by1", "Unable to save playback session", e)
+        }
+    }
+
+    private fun persistSessionInternal() {
         val player = exoPlayer ?: return
         val app = application as? OneByOneApplication ?: return
         if (player.mediaItemCount == 0) {
@@ -337,8 +348,12 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MutableList<MediaItem>> {
             val future = SettableFuture.create<MutableList<MediaItem>>()
             serviceScope.launch {
+              try {
                 val resolved = mediaItems.map { resolvePlayableItem(it) }.toMutableList()
                 future.set(resolved)
+              } catch (e: Throwable) {
+                future.setException(e)
+              }
             }
             return future
         }
@@ -353,6 +368,7 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
             serviceScope.launch {
+              try {
                 // If Android Auto asks to play a single track from a browsed folder, load its folder queue
                 if (mediaItems.size == 1) {
                     val requestedId = mediaItems[0].mediaId
@@ -376,6 +392,9 @@ class PlaybackService : MediaLibraryService() {
                 val resolved = mediaItems.map { resolvePlayableItem(it) }
                 val safeIndex = startIndex.coerceIn(0, (resolved.size - 1).coerceAtLeast(0))
                 future.set(MediaSession.MediaItemsWithStartPosition(resolved, safeIndex, startPositionMs))
+              } catch (e: Throwable) {
+                future.setException(e)
+              }
             }
             return future
         }
@@ -495,7 +514,14 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun buildServiceNotificationArtwork(track: TrackItem, embeddedCover: ByteArray?): ByteArray? {
+    private fun buildServiceNotificationArtwork(track: TrackItem, embeddedCover: ByteArray?): ByteArray? =
+        try {
+            renderServiceNotificationArtwork(track, embeddedCover)
+        } catch (_: Throwable) {
+            embeddedCover?.takeIf { it.isNotEmpty() }
+        }
+
+    private fun renderServiceNotificationArtwork(track: TrackItem, embeddedCover: ByteArray?): ByteArray? {
         val app = application as OneByOneApplication
         val settings = app.settingsFlow.value
         val cassetteStyle = app.resolveCassetteStyle(track)
@@ -521,6 +547,11 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        playbackErrorHandler?.let {
+            exoPlayer?.removeListener(it)
+            it.release()
+        }
+        playbackErrorHandler = null
         persistSession()
         audioRouteMonitor?.unregister()
         audioRouteMonitor = null

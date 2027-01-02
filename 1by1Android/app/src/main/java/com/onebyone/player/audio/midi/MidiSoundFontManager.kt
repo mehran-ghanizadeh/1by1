@@ -71,7 +71,7 @@ class MidiSoundFontManager(private val context: Context) {
             return wavFile
         }
 
-        val midiBytes = readUriBytes(midiUri)
+        val midiBytes = readUriBytes(midiUri, midi = true)
             ?: throw IllegalStateException("Unable to read MIDI data from $midiUri")
         val song = MidiFileParser.parse(midiBytes)
         val soundFont = getOrLoadSoundFont()
@@ -111,13 +111,18 @@ class MidiSoundFontManager(private val context: Context) {
         }
     }
 
-    private fun readUriBytes(uri: Uri): ByteArray? {
+    private fun readUriBytes(uri: Uri, midi: Boolean = false): ByteArray? {
         return if (uri.scheme == "file" || uri.scheme.isNullOrEmpty()) {
             val path = uri.path ?: return null
             val f = File(path)
-            if (f.exists() && f.isFile) f.readBytes() else null
+            if (f.exists() && f.isFile) {
+                if (midi) com.onebyone.player.model.SafeAudio.readMidiFile(f) else f.readBytes()
+            } else null
         } else {
-            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            context.contentResolver.openInputStream(uri)?.use {
+                if (midi) com.onebyone.player.model.SafeAudio.readBounded(it, com.onebyone.player.model.SafeAudio.MAX_MIDI_BYTES)
+                else it.readBytes()
+            }
         }
     }
 

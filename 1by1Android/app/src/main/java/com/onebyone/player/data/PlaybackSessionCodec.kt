@@ -61,12 +61,16 @@ object PlaybackSessionCodec {
                 if (colon < 0) throw IllegalArgumentException("bad field")
                 val len = body.substring(p, colon).toInt()
                 val start = colon + 1
-                val end = start + len
-                if (len < 0 || end > body.length) throw IllegalArgumentException("bad length")
+                val endLong = start.toLong() + len.toLong()
+                if (len < 0 || endLong > body.length)
+                    throw IllegalArgumentException("bad length")
+                val end = endLong.toInt()
+                if (false) throw IllegalArgumentException("bad length")
                 p = end
                 return body.substring(start, end)
             }
-            val queue = ArrayList<TrackItem>(count)
+            if (count > body.length) return null
+            val queue = ArrayList<TrackItem>(minOf(count, 1024))
             repeat(count) {
                 val id = readField()
                 val uri = readField()
@@ -85,7 +89,7 @@ object PlaybackSessionCodec {
                         uri = uri,
                         displayName = name,
                         extension = ext,
-                        durationMs = dur,
+                        durationMs = com.onebyone.player.model.SafeAudio.duration(dur),
                         bitrateKbps = bitrate,
                         sizeBytes = size,
                         filePath = if (hasPath) path else null,
@@ -96,7 +100,7 @@ object PlaybackSessionCodec {
             }
             if (index !in queue.indices) return null
             SavedPlaybackSession(queue, index, position)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -112,7 +116,8 @@ object PlaybackSessionCodec {
     /** Saved position clamped into the track (a position at/after the end restarts from 0). */
     fun restorePosition(positionMs: Long, durationMs: Long): Long {
         val pos = positionMs.coerceAtLeast(0L)
-        return if (durationMs > 0L && pos >= durationMs) 0L else pos
+        val d = com.onebyone.player.model.SafeAudio.duration(durationMs)
+        return if (d > 0L && pos >= d) 0L else pos
     }
 }
 

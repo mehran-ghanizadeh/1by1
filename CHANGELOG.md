@@ -5,6 +5,29 @@ All notable changes to [1by1](https://github.com/mehran-ghanizadeh/1by1) are doc
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Dates are the GitHub release publication dates (Asia/Dubai, UTC+4).
 
+## [v1.0.13] - 2027-01-02
+
+### Changed
+
+- Windows: The first time the Floating Cassette opens, it starts at the minimum cassette size (width 160), centered on the monitor of the normal window. After that, it restores the last floating size and position.
+- Windows: Leaving the Floating Cassette restores the exact normal window size and position, including whether it was maximized (saved in the new `window_maximized` setting).
+- Android: Version updated to 1.0.30 (versionCode 32).
+
+### Fixed
+
+- Windows: Fixed starting the app in floating mode overwriting the saved normal window size.
+- Android: Playback errors now skip to the next track. If every file fails, playback stops and shows a message. A restored paused session stays paused.
+- Android: Android Auto media callbacks and notification artwork loading no longer crash on exceptions.
+- Android: Invalid durations and bitrates are sanitized. The app uses a fallback duration or an MP3 estimate, and shows no length if neither is available.
+- Android: Fixed an overflow in the MIDI parser when reading corrupt chunk lengths.
+- Android: Malformed ID3 TLEN tags no longer throw errors (`SafeExtractorsFactory`).
+
+### Release assets
+
+- `1by1.exe` — Windows standalone
+- `1by1.apk` — Android v1.0.30
+- `1by1.vsix` — Visual Studio 2022 / VS 18 Insiders
+
 ## [v1.0.12] - 2027-01-02
 
 ### Changed

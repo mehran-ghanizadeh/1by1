@@ -90,7 +90,11 @@ object MidiSynthesizer {
         soundFont: SoundFont2?,
         output: OutputStream,
     ): Long {
-        val totalSeconds = (song.durationSeconds + MidiFileParser.TAIL_SECONDS).coerceAtLeast(0.5)
+        val totalSeconds = if (song.durationSeconds.isFinite()) {
+            (song.durationSeconds + MidiFileParser.TAIL_SECONDS).coerceAtLeast(0.5)
+        } else {
+            throw java.io.IOException("Invalid MIDI duration")
+        }
         val totalFrames = (totalSeconds * SAMPLE_RATE).toLong().coerceAtMost(SAMPLE_RATE.toLong() * 3600L)
         val dataBytes = totalFrames * CHANNELS * 2L
 

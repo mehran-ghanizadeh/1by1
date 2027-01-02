@@ -69,11 +69,12 @@ object MidiFileParser {
                 if (id0 == 'd'.code.toByte() && id1 == 'a'.code.toByte() &&
                     id2 == 't'.code.toByte() && id3 == 'a'.code.toByte()
                 ) {
-                    val end = (start + size).coerceAtMost(bytes.size)
+                    val end = (start.toLong() + size.toLong()).coerceIn(0L, bytes.size.toLong()).toInt()
                     if (end > start) return bytes.copyOfRange(start, end)
                     break
                 }
-                pos = start + size + (size and 1)
+                val nextPos = start.toLong() + size.toLong() + (size and 1).toLong()
+            pos = if (size < 0 || nextPos > bytes.size.toLong()) start else nextPos.toInt()
                 if (pos <= start) break
             }
         }
@@ -83,7 +84,7 @@ object MidiFileParser {
     fun probeDurationMs(bytes: ByteArray): Long {
         return try {
             val song = parse(bytes)
-            ((song.durationSeconds + TAIL_SECONDS) * 1000.0).toLong().coerceAtLeast(0L)
+            com.onebyone.player.model.SafeAudio.fromSeconds(song.durationSeconds + TAIL_SECONDS)
         } catch (_: Throwable) {
             0L
         }
@@ -99,7 +100,7 @@ object MidiFileParser {
         }
 
         val headerLen = readU32BE(bytes, 4)
-        if (headerLen < 6 || 8 + headerLen > bytes.size) {
+        if (headerLen < 6 || 8L + headerLen.toLong() > bytes.size.toLong()) {
             throw IllegalArgumentException("Corrupt MIDI header length: $headerLen")
         }
 
@@ -132,7 +133,7 @@ object MidiFileParser {
                 bytes[pos + 3] == 'k'.code.toByte()
             val chunkLen = readU32BE(bytes, pos + 4)
             val trackStart = pos + 8
-            val trackEnd = (trackStart + chunkLen).coerceAtMost(bytes.size)
+            val trackEnd = (trackStart.toLong() + chunkLen.toLong()).coerceIn(trackStart.toLong(), bytes.size.toLong()).toInt()
             pos = trackEnd
             if (!isMTrk) continue
             tracksParsed++

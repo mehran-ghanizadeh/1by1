@@ -93,7 +93,7 @@ fun TrackDetailsSheet(
     val fileRows = buildList {
         add("File name" to details.displayName)
         add("Format" to details.extension.ifBlank { dash }.uppercase(Locale.ROOT))
-        add("Duration" to if (details.durationMs > 0L) Formatters.formatDuration(details.durationMs) else dash)
+        add("Duration" to if (com.onebyone.player.model.SafeAudio.duration(details.durationMs) > 0L) Formatters.formatDuration(details.durationMs) else dash)
         add(Formatters.bitrateChannelsLabel(details.channels) to Formatters.formatBitrateChannels(details.bitrateKbps, details.channels).ifBlank { dash })
         add(
             "Sample rate" to if (details.sampleRateHz > 0) {

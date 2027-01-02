@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+pub mod geometry;
 pub mod integration;
 pub use integration::{IntegrationState, apply_integration_state, read_integration_state};
 

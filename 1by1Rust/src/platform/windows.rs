@@ -1792,28 +1792,6 @@ fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-fn clamp_rect_to_work_area(mut r: RECT, work: RECT) -> RECT {
-    let w = (r.right - r.left).max(1);
-    let h = (r.bottom - r.top).max(1);
-    if r.left < work.left {
-        r.left = work.left;
-        r.right = r.left + w;
-    }
-    if r.top < work.top {
-        r.top = work.top;
-        r.bottom = r.top + h;
-    }
-    if r.right > work.right {
-        r.right = work.right;
-        r.left = (r.right - w).max(work.left);
-    }
-    if r.bottom > work.bottom {
-        r.bottom = work.bottom;
-        r.top = (r.bottom - h).max(work.top);
-    }
-    r
-}
-
 /// Width (mx) and height (my) of the invisible resize rim along each window edge, in pixels.
 /// Landscape cassette windows: the soft-shadow margin around the cassette silhouette plus a thin
 /// inner rim. Portrait dancer windows (1:2): only a thin fixed rim, because the shadow-margin
@@ -1888,61 +1866,6 @@ fn floating_point_is_interactive(cx: i32, cy: i32, client_w: i32, client_h: i32)
         x >= rx - pad && x <= rx + r.w + pad && y >= ry - pad && y <= ry + r.h + pad
     };
     in_rect(seek, 4.0) || in_rect(transport, 2.0)
-}
-
-/// Computes the floating cassette window rectangle when entering floating mode from current_rect:
-/// preserves the current window's position and width (clamped to [min_w, max_w] and monitor work
-/// area) with height locked to the cassette aspect ratio.
-fn compute_floating_entry_rect(
-    current_rect: RECT,
-    aspect: f64,
-    min_w: i32,
-    max_w: i32,
-    work: Option<RECT>,
-) -> RECT {
-    let cur_w = (current_rect.right - current_rect.left).max(1);
-    let mut max_w_eff = max_w.max(min_w);
-    if let Some(w) = work {
-        let max_by_mon_w = (((w.right - w.left) as f64) * 0.92).round() as i32;
-        let max_by_mon_h = ((((w.bottom - w.top) as f64) * 0.92) * aspect).round() as i32;
-        max_w_eff = max_w_eff.min(max_by_mon_w).min(max_by_mon_h).max(min_w);
-    }
-    let target_w = cur_w.clamp(min_w, max_w_eff);
-    let target_h = ((target_w as f64) / aspect).round().max(1.0) as i32;
-    let r = RECT {
-        left: current_rect.left,
-        top: current_rect.top,
-        right: current_rect.left + target_w,
-        bottom: current_rect.top + target_h,
-    };
-    if let Some(w) = work { clamp_rect_to_work_area(r, w) } else { r }
-}
-
-/// Computes the restored normal window rectangle when exiting floating cassette mode:
-/// respects the floating window's current position and width (clamped to normal min width and
-/// monitor work area), adding room for the titlebar and playback controls so the expanded cassette
-/// stays right in place without jumping back to an older location.
-fn compute_floating_exit_rect(floating_rect: RECT, dpi_scale: f64, work: Option<RECT>) -> RECT {
-    let min_w = (380.0 * dpi_scale).round() as i32;
-    let min_h = (320.0 * dpi_scale).round() as i32;
-    let chrome_h = (130.0 * dpi_scale).round() as i32;
-    let cur_w = (floating_rect.right - floating_rect.left).max(1);
-    let cur_h = (floating_rect.bottom - floating_rect.top).max(1);
-    let mut target_w = cur_w.max(min_w);
-    let mut target_h = (cur_h + chrome_h).max(min_h);
-    if let Some(w) = work {
-        let mon_w = (w.right - w.left).max(min_w);
-        let mon_h = (w.bottom - w.top).max(min_h);
-        target_w = target_w.min(mon_w);
-        target_h = target_h.min(mon_h);
-    }
-    let r = RECT {
-        left: floating_rect.left,
-        top: floating_rect.top,
-        right: floating_rect.left + target_w,
-        bottom: floating_rect.top + target_h,
-    };
-    if let Some(w) = work { clamp_rect_to_work_area(r, w) } else { r }
 }
 
 /// Computes the new aspect-ratio-locked window rectangle while dragging any edge or corner.
@@ -2259,19 +2182,161 @@ fn handle_floating_subclass_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
     }
 }
 
+fn saved_from_rect(r: RECT) -> super::SavedWindowRect {
+    super::SavedWindowRect {
+        x: r.left,
+        y: r.top,
+        width: r.right.saturating_sub(r.left),
+        height: r.bottom.saturating_sub(r.top),
+    }
+}
+
+fn rect_from_saved(r: super::SavedWindowRect) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.x.saturating_add(r.width),
+        bottom: r.y.saturating_add(r.height),
+    }
+}
+
+#[link(name = "shcore")]
+unsafe extern "system" {
+    fn GetDpiForMonitor(hmonitor: *mut c_void, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
+}
+
+fn monitor_scale_for_rect(rc: RECT, hwnd: HWND) -> f64 {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect};
+    unsafe {
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        if !mon.0.is_null() {
+            let (mut x, mut y) = (0u32, 0u32);
+            if GetDpiForMonitor(mon.0, 0, &mut x, &mut y) >= 0 && x > 0 {
+                return x as f64 / 96.0;
+            }
+        }
+    }
+    window_dpi_scale(hwnd)
+}
+
+/// Restored screen rectangle of a maximized window. GetWindowPlacement uses workspace coordinates,
+/// whose origin is the upper-left corner of the primary monitor's work area.
+fn maximized_normal_rect(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    };
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(hwnd, &mut wp).ok()?;
+        let mut r = wp.rcNormalPosition;
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 == 0 {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !mon.0.is_null() && GetMonitorInfoW(mon, &mut info).as_bool() {
+                let dx = info.rcWork.left - info.rcMonitor.left;
+                let dy = info.rcWork.top - info.rcMonitor.top;
+                r.left += dx;
+                r.right += dx;
+                r.top += dy;
+                r.bottom += dy;
+            }
+        }
+        Some(r)
+    }
+}
+
+/// Normal-mode geometry and maximized state. While floating, returns the remembered normal state.
+pub fn current_normal_window_state() -> Option<(super::SavedWindowRect, bool)> {
+    use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+    if FLOATING_MODE.load(Ordering::Acquire) {
+        let st = FLOATING_STATE.lock().ok()?;
+        let r = saved_from_rect(st.saved_normal_rect);
+        return super::geometry::valid(r).then_some((r, st.saved_normal_maximized));
+    }
+    let cur = current_window_rect()?;
+    let hwnd = HWND(main_window());
+    if !hwnd.0.is_null() && unsafe { IsZoomed(hwnd).as_bool() } {
+        let r = saved_from_rect(maximized_normal_rect(hwnd)?);
+        return Some((r, true));
+    }
+    Some((cur, false))
+}
+
+pub fn maximize_normal_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
+    let raw = main_window();
+    if !raw.is_null() && !FLOATING_MODE.load(Ordering::Acquire) {
+        unsafe {
+            let _ = ShowWindow(HWND(raw), SW_MAXIMIZE);
+            let _ = PostMessageW(Some(HWND(raw)), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn floating_rect_for(normal: RECT, saved: Option<super::SavedWindowRect>, aspect: f64, min_lw: i32, max_lw: i32, hwnd: HWND) -> RECT {
+    let probe = saved.filter(|s| super::geometry::valid(*s)).map(rect_from_saved).unwrap_or(normal);
+    let work = work_area_for_rect(probe).or_else(|| monitor_work_area(hwnd)).map(saved_from_rect);
+    let scale = monitor_scale_for_rect(probe, hwnd);
+    rect_from_saved(super::geometry::floating_entry(saved_from_rect(normal), saved, aspect, scale, min_lw, max_lw, work))
+}
+
+/// Moving between monitors can synchronously trigger a DPI resize; reapply the intended rectangle.
+fn reapply_window_rect_if_needed(hwnd: HWND, target: RECT) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOZORDER};
+    unsafe {
+        let mut actual = RECT::default();
+        if GetWindowRect(hwnd, &mut actual).is_ok() && actual != target {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                target.left,
+                target.top,
+                (target.right - target.left).max(1),
+                (target.bottom - target.top).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Switches the main window into a frameless, transparent, always-on-top, aspect-locked
 /// resizable floating cassette window. Preserves the normal window bounds and pin-to-top state.
-pub fn enter_floating_cassette(aspect_ratio: f64, default_logical_w: i32, min_logical_w: i32, max_logical_w: i32) {
+pub fn enter_floating_cassette(
+    aspect_ratio: f64,
+    default_logical_w: i32,
+    min_logical_w: i32,
+    max_logical_w: i32,
+    saved_floating: Option<super::SavedWindowRect>,
+) {
+    enter_floating_inner(aspect_ratio, default_logical_w, min_logical_w, max_logical_w, saved_floating, false);
+}
+
+fn enter_floating_inner(
+    aspect_ratio: f64,
+    default_logical_w: i32,
+    min_logical_w: i32,
+    max_logical_w: i32,
+    saved_floating: Option<super::SavedWindowRect>,
+    saved_normal_maximized: bool,
+) {
     use windows::Win32::Graphics::Dwm::{
         DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsZoomed, SW_RESTORE,
-        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetWindowLongPtrW, ShowWindow, WINDOWPLACEMENT,
-        WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-        WS_THICKFRAME,
+        GWL_STYLE, GetWindowLongPtrW, GetWindowRect, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED,
+        SWP_SHOWWINDOW, SetWindowLongPtrW, ShowWindow, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
+    if FLOATING_MODE.load(Ordering::Acquire) {
+        return;
+    }
     let raw = main_window();
     if raw.is_null() {
         return;
@@ -2285,34 +2350,29 @@ pub fn enter_floating_cassette(aspect_ratio: f64, default_logical_w: i32, min_lo
     let _ = unsafe { GetWindowRect(hwnd, &mut current_rect) };
     let mut normal_rect = current_rect;
     if was_maximized {
-        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
-            normal_rect = wp.rcNormalPosition;
+        if let Some(r) = maximized_normal_rect(hwnd) {
+            normal_rect = r;
         }
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
 
     let normal_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-    let scale = window_dpi_scale(hwnd);
-    let work = monitor_work_area(hwnd);
     FLOATING_EXIT_REQUESTED.store(false, Ordering::Release);
 
-    let target_rect = {
+    let target_rect = floating_rect_for(current_rect, saved_floating, aspect_ratio, min_logical_w, max_logical_w, hwnd);
+    {
         let Ok(mut st) = FLOATING_STATE.lock() else { return };
         st.saved_normal_style = normal_style;
         st.saved_normal_rect = normal_rect;
-        st.saved_normal_maximized = was_maximized;
+        st.saved_normal_maximized = was_maximized || saved_normal_maximized;
         st.aspect_ratio = aspect_ratio;
         st.min_logical_w = min_logical_w;
         st.max_logical_w = max_logical_w;
         st.resize_drag = None;
         st.move_drag = None;
         st.last_body_click = None;
-
-        let min_w = ((min_logical_w as f64) * scale).round() as i32;
-        let max_w = ((max_logical_w as f64) * scale).round() as i32;
-        compute_floating_entry_rect(current_rect, aspect_ratio, min_w, max_w, work)
-    };
+        st.last_floating_rect = Some(target_rect);
+    }
 
     let strip = WS_THICKFRAME.0 | WS_CAPTION.0 | WS_BORDER.0 | WS_DLGFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
     let new_style = ((normal_style as u32) & !strip) | WS_POPUP.0;
@@ -2338,53 +2398,56 @@ pub fn enter_floating_cassette(aspect_ratio: f64, default_logical_w: i32, min_lo
             target_rect.bottom - target_rect.top,
             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
+        reapply_window_rect_if_needed(hwnd, target_rect);
         let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
     }
 }
 
-/// Restores the normal framed window at the floating cassette's current position and size
-/// (plus room for the titlebar and playback controls) and restores the user's saved always-on-top setting.
+/// Restores the normal framed window to the exact geometry and maximized state it had before
+/// entering floating mode, and restores the user's saved always-on-top setting.
 pub fn exit_floating_cassette() {
     use windows::Win32::Graphics::Dwm::{
         DWMNCRP_USEWINDOWSTYLE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_DEFAULT, DwmSetWindowAttribute,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowRect, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetWindowLongPtrW,
+        GWL_STYLE, GetWindowRect, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetWindowLongPtrW, WS_MAXIMIZE,
     };
+    if !FLOATING_MODE.load(Ordering::Acquire) {
+        return;
+    }
     let raw = main_window();
     if raw.is_null() {
         FLOATING_MODE.store(false, Ordering::Release);
         return;
     }
     let hwnd = HWND(raw);
-    let scale = window_dpi_scale(hwnd);
-    let work = monitor_work_area(hwnd);
 
     FLOATING_EXIT_REQUESTED.store(false, Ordering::Release);
-    let (normal_style, exit_rect) = {
+    let mut cur = RECT::default();
+    let have_cur = unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok() && !unsafe { IsIconic(hwnd).as_bool() };
+    let (normal_style, saved_normal, maximized, had_capture) = {
         let Ok(mut st) = FLOATING_STATE.lock() else { return };
-        let had_capture = st.resize_drag.take().is_some() || st.move_drag.take().is_some();
+        let resize = st.resize_drag.take().is_some();
+        let moved = st.move_drag.take().is_some();
         st.last_body_click = None;
-        if had_capture {
-            unsafe { ReleaseCapture() };
-        }
-        let mut cur = RECT::default();
-        let rect = if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok() {
+        if have_cur {
             st.last_floating_rect = Some(cur);
-            compute_floating_exit_rect(cur, scale, work)
-        } else {
-            st.saved_normal_rect
-        };
-        (st.saved_normal_style, rect)
+        }
+        (st.saved_normal_style, st.saved_normal_rect, st.saved_normal_maximized, resize || moved)
     };
+    if had_capture {
+        unsafe { ReleaseCapture() };
+    }
+    let work = work_area_for_rect(saved_normal).or_else(|| monitor_work_area(hwnd));
+    let exit_rect = rect_from_saved(super::geometry::normal_exit(saved_from_rect(saved_normal), work.map(saved_from_rect)));
 
     FLOATING_MODE.store(false, Ordering::Release);
 
     let z_after = if ALWAYS_ON_TOP.load(Ordering::Relaxed) { HWND_TOPMOST } else { HWND_NOTOPMOST };
     unsafe {
         if normal_style != 0 {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, normal_style);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, normal_style & !(WS_MAXIMIZE.0 as isize));
         }
         let ncrp = DWMNCRP_USEWINDOWSTYLE.0 as u32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncrp as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32);
@@ -2396,18 +2459,24 @@ pub fn exit_floating_cassette() {
             Some(z_after),
             exit_rect.left,
             exit_rect.top,
-            (exit_rect.right - exit_rect.left).max(340),
-            (exit_rect.bottom - exit_rect.top).max(320),
+            (exit_rect.right - exit_rect.left).max(1),
+            (exit_rect.bottom - exit_rect.top).max(1),
             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
+        reapply_window_rect_if_needed(hwnd, exit_rect);
+        if maximized {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE,
+            );
+        }
         let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
     }
 }
 
-
-
 /// Clamps a saved window rectangle cleanly inside a monitor work area (left, top, right, bottom)
 /// so the window never opens off-screen after monitor disconnects or resolution changes.
+#[cfg(test)]
 fn clamp_saved_rect_to_work_area(
     rect: super::SavedWindowRect,
     work: RECT,
@@ -2470,8 +2539,8 @@ pub fn current_window_rect() -> Option<super::SavedWindowRect> {
     Some(super::SavedWindowRect { x: rc.left, y: rc.top, width: w, height: h })
 }
 
-/// Restores the normal framed window's saved position and size, clamped cleanly onto the nearest
-/// connected monitor's work area.
+/// Restores the normal framed window's saved position and size, preserving it exactly when it is
+/// still visible and moving it onto the nearest monitor otherwise.
 pub fn restore_normal_window_rect(saved: super::SavedWindowRect) {
     use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
     let raw = main_window();
@@ -2479,29 +2548,20 @@ pub fn restore_normal_window_rect(saved: super::SavedWindowRect) {
         return;
     }
     let hwnd = HWND(raw);
-    let scale = window_dpi_scale(hwnd);
-    let min_w = (340.0 * scale).round() as i32;
-    let min_h = (320.0 * scale).round() as i32;
-    let probe = RECT {
-        left: saved.x,
-        top: saved.y,
-        right: saved.x + saved.width,
-        bottom: saved.y + saved.height,
-    };
-    let clamped = match work_area_for_rect(probe).or_else(|| monitor_work_area(hwnd)) {
-        Some(work) => clamp_saved_rect_to_work_area(saved, work, min_w, min_h),
-        None => saved,
-    };
+    let probe = rect_from_saved(saved);
+    let work = work_area_for_rect(probe).or_else(|| monitor_work_area(hwnd));
+    let target = rect_from_saved(super::geometry::normal_exit(saved, work.map(saved_from_rect)));
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             None,
-            clamped.x,
-            clamped.y,
-            clamped.width,
-            clamped.height,
+            target.left,
+            target.top,
+            (target.right - target.left).max(1),
+            (target.bottom - target.top).max(1),
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        reapply_window_rect_if_needed(hwnd, target);
         let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
     }
 }
@@ -2519,23 +2579,17 @@ pub fn set_floating_aspect_ratio(aspect_ratio: f64) {
         return;
     }
     let hwnd = HWND(raw);
-    {
+    let (min_lw, max_lw) = {
         let Ok(mut st) = FLOATING_STATE.lock() else { return };
         if (st.aspect_ratio - aspect_ratio).abs() < 1e-6 {
             return;
         }
         st.aspect_ratio = aspect_ratio;
-    }
-    let mut r = RECT::default();
-    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
-    let scale = window_dpi_scale(hwnd);
-    let (min_lw, max_lw) = {
-        let Ok(st) = FLOATING_STATE.lock() else { return };
         (st.min_logical_w, st.max_logical_w)
     };
-    let min_w = ((min_lw as f64) * scale).round() as i32;
-    let max_w = ((max_lw as f64) * scale).round() as i32;
-    let target = compute_floating_entry_rect(r, aspect_ratio, min_w, max_w, monitor_work_area(hwnd));
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+    let target = floating_rect_for(r, Some(saved_from_rect(r)), aspect_ratio, min_lw, max_lw, hwnd);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -2546,11 +2600,12 @@ pub fn set_floating_aspect_ratio(aspect_ratio: f64) {
             target.bottom - target.top,
             SWP_NOACTIVATE,
         );
+        reapply_window_rect_if_needed(hwnd, target);
     }
 }
-/// Launches directly into the frameless floating cassette window at a saved floating rectangle
-/// (clamped to the nearest connected monitor), while remembering the saved normal window rect so
-/// exiting floating mode restores cleanly.
+
+/// Launches directly into the frameless floating window at the saved floating rectangle (or the
+/// minimum size on first use), while remembering the saved normal window so exiting restores it.
 pub fn restore_floating_cassette(
     aspect_ratio: f64,
     default_logical_w: i32,
@@ -2558,44 +2613,24 @@ pub fn restore_floating_cassette(
     max_logical_w: i32,
     saved_floating: Option<super::SavedWindowRect>,
     saved_normal: Option<super::SavedWindowRect>,
+    saved_normal_maximized: bool,
 ) {
     if let Some(nr) = saved_normal {
         restore_normal_window_rect(nr);
     }
-    enter_floating_cassette(aspect_ratio, default_logical_w, min_logical_w, max_logical_w);
-    if let Some(fr) = saved_floating {
-        let raw = main_window();
-        if raw.is_null() {
-            return;
-        }
-        let hwnd = HWND(raw);
-        let scale = window_dpi_scale(hwnd);
-        let min_w = ((min_logical_w as f64) * scale).round() as i32;
-        let max_w = ((max_logical_w as f64) * scale).round() as i32;
-        let target_w = fr.width.clamp(min_w, max_w);
-        let target_h = ((target_w as f64) / aspect_ratio).round().max(1.0) as i32;
-        let candidate = super::SavedWindowRect { x: fr.x, y: fr.y, width: target_w, height: target_h };
-        let probe = RECT {
-            left: candidate.x,
-            top: candidate.y,
-            right: candidate.x + candidate.width,
-            bottom: candidate.y + candidate.height,
-        };
-        let clamped = match work_area_for_rect(probe).or_else(|| monitor_work_area(hwnd)) {
-            Some(work) => clamp_saved_rect_to_work_area(candidate, work, min_w, ((min_w as f64) / aspect_ratio).round().max(1.0) as i32),
-            None => candidate,
-        };
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                clamped.x,
-                clamped.y,
-                clamped.width,
-                clamped.height,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-            );
-            let _ = PostMessageW(Some(hwnd), WM_APP_RESYNC_SWAPCHAIN, WPARAM(0), LPARAM(0));
+    enter_floating_inner(
+        aspect_ratio,
+        default_logical_w,
+        min_logical_w,
+        max_logical_w,
+        saved_floating,
+        saved_normal_maximized,
+    );
+    if let Some(nr) = saved_normal.filter(|r| super::geometry::valid(*r)) {
+        if FLOATING_MODE.load(Ordering::Acquire) {
+            if let Ok(mut st) = FLOATING_STATE.lock() {
+                st.saved_normal_rect = rect_from_saved(nr);
+            }
         }
     }
 }
@@ -2695,36 +2730,6 @@ mod floating_window_tests {
     }
 
     #[test]
-    fn floating_entry_rect_keeps_current_position_and_width() {
-        let aspect = 1090.0 / 748.0;
-        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-        let current = RECT { left: 420, top: 180, right: 1080, bottom: 860 };
-        let entry = compute_floating_entry_rect(current, aspect, 310, 1200, Some(work));
-        assert_eq!(entry.left, 420);
-        assert_eq!(entry.top, 180);
-        assert_eq!(entry.right - entry.left, 660);
-        let expected_h = (660.0 / aspect).round() as i32;
-        assert_eq!(entry.bottom - entry.top, expected_h);
-
-        // Maximized window with negative invisible border clamps cleanly into monitor work area & max_w.
-        let max_win = RECT { left: -8, top: -8, right: 1928, bottom: 1048 };
-        let entry_max = compute_floating_entry_rect(max_win, aspect, 310, 1200, Some(work));
-        assert_eq!(entry_max.left, 0);
-        assert_eq!(entry_max.top, 0);
-        assert_eq!(entry_max.right - entry_max.left, 1200);
-
-        // With the 160 minimum, a narrow current window keeps its own width instead of being
-        // bumped up to the old 310 minimum; anything below 160 is raised to 160.
-        let narrow = RECT { left: 100, top: 100, right: 300, bottom: 500 }; // 200 wide
-        let entry_narrow = compute_floating_entry_rect(narrow, aspect, 160, 1200, Some(work));
-        assert_eq!(entry_narrow.right - entry_narrow.left, 200);
-        assert_eq!(entry_narrow.bottom - entry_narrow.top, (200.0 / aspect).round() as i32);
-        let tinier = RECT { left: 100, top: 100, right: 220, bottom: 500 }; // 120 wide
-        let entry_tiny = compute_floating_entry_rect(tinier, aspect, 160, 1200, Some(work));
-        assert_eq!(entry_tiny.right - entry_tiny.left, 160);
-    }
-
-    #[test]
     fn floating_double_click_requires_two_close_timely_clicks() {
         assert!(!is_floating_double_click(None, 1000, 200, 150, 500, 6, 6));
         let first = Some(FloatingClickRecord { at_ms: 1000, x: 200, y: 150 });
@@ -2737,32 +2742,6 @@ mod floating_window_tests {
         assert!(!is_floating_double_click(first, 1150, 200, 170, 500, 6, 6));
     }
 
-    #[test]
-    fn floating_exit_rect_respects_current_position_and_size() {
-        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-        let floating = RECT { left: 700, top: 240, right: 1300, bottom: 652 }; // 600x412
-        let exit = compute_floating_exit_rect(floating, 1.0, Some(work));
-        assert_eq!(exit.left, 700);
-        assert_eq!(exit.top, 240);
-        assert_eq!(exit.right - exit.left, 600);
-        assert_eq!(exit.bottom - exit.top, 542); // 412 + 130 chrome
-
-        // Very small floating width clamps up to normal min width (380) and stays in work area.
-        let tiny_near_edge = RECT { left: 1650, top: 820, right: 1960, bottom: 1033 }; // 310x213
-        let exit_clamped = compute_floating_exit_rect(tiny_near_edge, 1.0, Some(work));
-        assert_eq!(exit_clamped.right - exit_clamped.left, 380);
-        assert!(exit_clamped.right <= work.right);
-        assert!(exit_clamped.bottom <= work.bottom);
-
-        // Compact 160-wide floating cassette near the edge also returns to the normal minimum.
-        let compact_near_edge = RECT { left: 1700, top: 900, right: 1860, bottom: 1010 }; // 160x110
-        let exit_compact = compute_floating_exit_rect(compact_near_edge, 1.0, Some(work));
-        assert_eq!(exit_compact.left, work.right - 380); // shifted left to stay inside the work area
-        assert_eq!(exit_compact.top, work.bottom - 320); // shifted up: height raised to normal min height
-        assert_eq!(exit_compact.right - exit_compact.left, 380);
-        assert!(exit_compact.right <= work.right);
-        assert!(exit_compact.bottom <= work.bottom);
-    }
 }
 #[cfg(test)]
 mod taskbar_dwm_tests {

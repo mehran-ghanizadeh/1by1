@@ -38,6 +38,9 @@ object TolerantPlayback {
             .setConstantBitrateSeekingAlwaysEnabled(true)
             .setMp3ExtractorFlags(MP3_EXTRACTOR_FLAGS)
 
+    fun createSafeExtractorsFactory(): androidx.media3.extractor.ExtractorsFactory =
+        SafeExtractorsFactory(createExtractorsFactory())
+
     /** True when the FFmpeg extension is packaged and its native library loads. */
     fun isFfmpegAvailable(): Boolean = try {
         val lib = Class.forName(FFMPEG_LIBRARY_CLASS)

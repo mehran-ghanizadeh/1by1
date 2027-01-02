@@ -335,7 +335,7 @@ private fun LockscreenCassetteContent(
     var trackTags by remember { mutableStateOf<TrackDetails?>(null) }
     LaunchedEffect(currentTrack?.uri) {
         trackTags = currentTrack?.let { t ->
-            withContext(Dispatchers.IO) { AudioTagReader.readFullDetails(context, t) }
+            withContext(Dispatchers.IO) { try { AudioTagReader.readFullDetails(context, t) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Throwable) { null } }
         }
     }
 
@@ -450,7 +450,7 @@ private fun LockscreenCassetteContent(
         }
 
         // Compact seek slider + transport controls
-        val displayPosMs = seekPreviewFraction?.let { (it * playback.durationMs).toLong() } ?: playback.positionMs
+        val displayPosMs = seekPreviewFraction?.let { com.onebyone.player.model.SafeAudio.seekPosition(it, playback.durationMs) } ?: playback.positionMs
         // Dancers always stack: seek slider directly under the feet, transport buttons underneath it.
         if (isLandscape && !DancerCatalog.isDancer(settings.dancerId)) {
             // Extra-compact single-band footer in landscape so the cassette gets maximum height & width.
@@ -501,8 +501,8 @@ private fun LockscreenCassetteContent(
                     value = progress,
                     onValueChange = { frac ->
                         seekPreviewFraction = frac
-                        if (playback.durationMs > 0L) {
-                            onSeekTo((frac * playback.durationMs).toLong())
+                        if (com.onebyone.player.model.SafeAudio.duration(playback.durationMs) > 0L) {
+                            onSeekTo(com.onebyone.player.model.SafeAudio.seekPosition(frac, playback.durationMs))
                         }
                         seekPreviewFraction = null
                     },
@@ -511,7 +511,7 @@ private fun LockscreenCassetteContent(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = Formatters.formatDuration(playback.durationMs),
+                    text = if (com.onebyone.player.model.SafeAudio.duration(playback.durationMs) > 0L) Formatters.formatDuration(playback.durationMs) else "",
                     color = palette.fg.copy(alpha = 0.75f),
                     fontSize = 11.sp,
                 )
@@ -536,8 +536,8 @@ private fun LockscreenCassetteContent(
                         value = progress,
                         onValueChange = { frac ->
                             seekPreviewFraction = frac
-                            if (playback.durationMs > 0L) {
-                                onSeekTo((frac * playback.durationMs).toLong())
+                            if (com.onebyone.player.model.SafeAudio.duration(playback.durationMs) > 0L) {
+                                onSeekTo(com.onebyone.player.model.SafeAudio.seekPosition(frac, playback.durationMs))
                             }
                             seekPreviewFraction = null
                         },
@@ -546,7 +546,7 @@ private fun LockscreenCassetteContent(
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        text = Formatters.formatDuration(playback.durationMs),
+                        text = if (com.onebyone.player.model.SafeAudio.duration(playback.durationMs) > 0L) Formatters.formatDuration(playback.durationMs) else "",
                         color = palette.fg.copy(alpha = 0.75f),
                         fontSize = 11.5.sp,
                     )

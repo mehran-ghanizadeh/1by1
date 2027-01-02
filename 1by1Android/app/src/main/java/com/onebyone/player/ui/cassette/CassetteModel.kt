@@ -97,8 +97,8 @@ object CassetteModel {
     /** Playback progress in [0, 1] driving the spools; a seek preview wins over the live position. */
     fun progress(positionMs: Long, durationMs: Long, seekPreview: Float?, stopped: Boolean): Float {
         if (seekPreview != null) return if (seekPreview.isNaN()) 0f else seekPreview.coerceIn(0f, 1f)
-        if (durationMs <= 0L || stopped) return 0f
-        return (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        if (com.onebyone.player.model.SafeAudio.duration(durationMs) <= 0L || stopped) return 0f
+        return com.onebyone.player.model.SafeAudio.progress(positionMs, durationMs)
     }
 
     /** Text box for ruled line N (0 or 1), relative to the fitted cassette rectangle. */

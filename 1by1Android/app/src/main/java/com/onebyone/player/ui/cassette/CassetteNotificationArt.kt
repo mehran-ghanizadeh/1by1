@@ -75,7 +75,11 @@ object CassetteNotificationArt {
         titleOverride: String? = null,
         artistOverride: String? = null,
     ): ByteArray? {
-        val out = Bitmap.createBitmap(OUT_SIZE, OUT_SIZE, Bitmap.Config.ARGB_8888)
+        val out = try {
+            Bitmap.createBitmap(OUT_SIZE, OUT_SIZE, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            return null
+        }
         var coverBmp: Bitmap? = null
         try {
             val canvas = Canvas(out)

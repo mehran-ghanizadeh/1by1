@@ -43,7 +43,7 @@ fun OneByOneSlider(
     onValueChangeFinished: (() -> Unit)? = null,
 ) {
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-6f)
-    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val fraction = com.onebyone.player.model.SafeAudio.clampProgress((value - valueRange.start) / span)
     val latestOnChange by rememberUpdatedState(onValueChange)
     val latestOnFinished by rememberUpdatedState(onValueChangeFinished)
 
@@ -126,7 +126,7 @@ fun VerticalEqSlider(
     enabled: Boolean = true,
 ) {
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-6f)
-    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val fraction = com.onebyone.player.model.SafeAudio.clampProgress((value - valueRange.start) / span)
     val latestOnChange by rememberUpdatedState(onValueChange)
 
     Canvas(

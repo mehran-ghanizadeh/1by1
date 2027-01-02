@@ -52,7 +52,15 @@ private class MidiAwareDataSource(
     override fun open(dataSpec: DataSpec): Long {
         val uri = dataSpec.uri
         if (isMidiUri(uri)) {
-            val wavFile = soundFontManager.getOrRenderWav(uri)
+            val wavFile = try {
+                soundFontManager.getOrRenderWav(uri)
+            } catch (e: java.io.IOException) {
+                throw e
+            } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                throw java.io.IOException("Unable to read MIDI file", e)
+            }
             val wavUri = Uri.fromFile(wavFile)
             val wavSpec = dataSpec.buildUpon().setUri(wavUri).build()
             active = fileDataSource

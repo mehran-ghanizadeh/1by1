@@ -33,7 +33,10 @@ pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
 
-pub fn enter_floating_cassette(_aspect_ratio: f64, _default_logical_w: i32, _min_logical_w: i32, _max_logical_w: i32) {}
+pub fn enter_floating_cassette(_aspect_ratio: f64, _default_logical_w: i32, _min_logical_w: i32, _max_logical_w: i32, _saved_floating: Option<super::SavedWindowRect>) {}
+
+pub fn current_normal_window_state() -> Option<(super::SavedWindowRect, bool)> { None }
+pub fn maximize_normal_window() {}
 
 pub fn exit_floating_cassette() {}
 pub fn set_floating_aspect_ratio(_aspect_ratio: f64) {}
@@ -64,4 +67,5 @@ pub fn restore_floating_cassette(
     _max_logical_w: i32,
     _saved_floating: Option<super::SavedWindowRect>,
     _saved_normal: Option<super::SavedWindowRect>,
+    _saved_normal_maximized: bool,
 ) {}
