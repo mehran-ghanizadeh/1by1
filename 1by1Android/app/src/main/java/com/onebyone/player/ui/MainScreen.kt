@@ -94,6 +94,7 @@ import com.onebyone.player.ui.cassette.CassetteMotion
 import com.onebyone.player.ui.cassette.ExpandedCassette
 import com.onebyone.player.ui.cassette.rememberCassetteResources
 import com.onebyone.player.ui.cassette.rememberReelAngleState
+import com.onebyone.player.ui.cassette.ReelAngles
 import com.onebyone.player.ui.dancer.DancerCatalog
 import com.onebyone.player.ui.dancer.ExpandedDancer
 import com.onebyone.player.ui.dancer.DancerTrackTitle
@@ -344,7 +345,6 @@ fun MainScreen(
     }
     val cassetteRes = rememberCassetteResources(cassetteTrack)
     // Reel angle as State: read only inside the cassette Canvas draw lambdas (draw phase).
-    val reelAngleState = rememberReelAngleState(cassetteMotion, playbackSpeed)
     var isSeeking by remember { mutableStateOf(false) }
     var seekPreview by remember { mutableFloatStateOf(0f) }
     val seekingNow by rememberUpdatedState(isSeeking)
@@ -358,7 +358,8 @@ fun MainScreen(
             stopped = pb.currentTrack == null || (!pb.isPlaying && pb.positionMs == 0L),
         )
     }
-    val reelAngleProvider: () -> Float = { reelAngleState.value }
+    val reelAngleState = rememberReelAngleState(cassetteMotion, playbackSpeed, cassetteProgressProvider)
+    val reelAngleProvider: () -> ReelAngles = { reelAngleState.value }
     val dancerSelected = DancerCatalog.isDancer(settings.dancerId)
     val cassetteContext = LocalContext.current
     val orientationActivity = remember(cassetteContext) { cassetteContext.findHostActivity() }

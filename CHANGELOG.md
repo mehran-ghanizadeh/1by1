@@ -5,6 +5,26 @@ All notable changes to [1by1](https://github.com/mehran-ghanizadeh/1by1) are doc
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Dates are the GitHub release publication dates (Asia/Dubai, UTC+4).
 
+## [v1.0.12] - 2027-01-02
+
+### Changed
+
+- Windows, Visual Studio, and Android: Cassette reels now spin like a real cassette. Each reel's speed comes from the constant tape speed (4.76 cm/s) and the radius of the tape wound on that reel, so an almost empty reel turns at about 41 rpm and a full reel at about 18 rpm. At the start of a track the right reel spins fast and the left reel slowly; toward the end it is the other way round.
+- Android: Version updated to 1.0.29 (versionCode 31).
+
+### Fixed
+
+- Windows and Visual Studio: Fixed a crash on every launch when the restored folder contained an MP3 whose Xing header declares 0 frames and was written by Lavf (for example `Moein-Termeho-Atlas-(Remix).mp3`). While the track list read track lengths at startup, the Symphonia MP3 reader subtracted the encoder delay from a zero frame count, which overflowed and aborted the app. Such decoder panics are now caught and treated as a decoder error, so the file opens through the Media Foundation fallback instead.
+- Android: Fixed the MetalSunburst cassette label, which was drawn at the bottom over the trapezoid; it now uses the same label panel as Windows (Android 1.0.27).
+- Android: Cassette models and reel-hub colors now use the same hash formulas and geometry as Windows, so a track gets the same model and color on both platforms (Android 1.0.28).
+- Windows: Fixed the taskbar thumbnail appearing horizontally stretched on the first hover. The bitmap returned to Windows is now exactly the requested size, with the cassette centered on transparent padding.
+
+### Release assets
+
+- `1by1.exe` — Windows standalone
+- `1by1.apk` — Android v1.0.29
+- `1by1.vsix` — Visual Studio 2022 / VS 18 Insiders
+
 ## [v1.0.11] - 2026-12-29
 
 ### Added

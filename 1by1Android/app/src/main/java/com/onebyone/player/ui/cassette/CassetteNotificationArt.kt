@@ -121,7 +121,7 @@ object CassetteNotificationArt {
             canvas.save()
             canvas.translate(fitted.x, fitted.y)
             canvas.scale(sx, sy)
-            CassetteVector.draw(canvas, cassetteStyle, progress, 0f, true)
+            CassetteVector.draw(canvas, cassetteStyle, progress, ReelAngles.ZERO, true)
             canvas.restore()
 
             // 4. Label cover art thumbnail + 2-line track text

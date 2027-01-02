@@ -133,7 +133,14 @@ fn build_decoder(
     if let Some(h) = hint {
         builder = builder.with_hint(h);
     }
-    builder.build()
+    // Symphonia 0.5 panics (subtract with overflow) instead of failing on some malformed MP3s,
+    // e.g. a Xing header with 0 frames written by Lavf, whose encoder delay is 529 samples:
+    // num_frames - delay - padding underflows. Turn such a panic into a normal decoder error so
+    // the fallbacks (and Media Foundation) still get their chance and the app keeps running.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build())) {
+        Ok(r) => r,
+        Err(_) => Err(rodio::decoder::DecoderError::DecodeError("decoder panicked on malformed input")),
+    }
 }
 
 /// A decoded track: Symphonia (via rodio) normally, Windows Media Foundation as the fallback.
@@ -569,5 +576,77 @@ mod fallback_tests {
                 Err(e) => println!("{}: FAILED {e}", p.display()),
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod xing_zero_frames_tests {
+    use super::*;
+
+    /// MPEG-1 Layer III, 320 kbps, 44.1 kHz, stereo frame (1044 bytes), silent payload.
+    fn frame() -> Vec<u8> {
+        let mut f = vec![0u8; 1044];
+        f[..4].copy_from_slice(&[0xFF, 0xFB, 0xE0, 0x00]);
+        f
+    }
+
+    /// The first frame carries a Xing header declaring a number of MPEG frames, followed by a
+    /// Lavf "LAME" extension whose delay/padding field is 0 (=> 529-sample encoder delay).
+    fn mp3_with_xing(frames: u32, count: usize) -> Vec<u8> {
+        let mut first = frame();
+        let x = 4 + 32; // stereo MPEG-1 side info is 32 bytes
+        first[x..x + 4].copy_from_slice(b"Xing");
+        first[x + 4..x + 8].copy_from_slice(&0x0Fu32.to_be_bytes());
+        first[x + 8..x + 12].copy_from_slice(&frames.to_be_bytes());
+        first[x + 12..x + 16].copy_from_slice(&0u32.to_be_bytes());
+        let lame = x + 16 + 100 + 4;
+        first[lame..lame + 4].copy_from_slice(b"Lavf");
+        let mut v = first;
+        for _ in 1..count {
+            v.extend(frame());
+        }
+        v
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("onebyone-br92-{}-{}", std::process::id(), name));
+        p
+    }
+
+    /// Regression: a Xing header with 0 frames plus the Lavf encoder delay made Symphonia panic
+    /// with "attempt to subtract with overflow" while the track list probed durations at startup,
+    /// which aborted the whole app. Opening and probing must not panic, and on Windows the file
+    /// is decoded through the Media Foundation fallback.
+    #[test]
+    fn xing_header_with_zero_frames_does_not_crash_probe_or_open() {
+        let p = temp_path("xing-zero.mp3");
+        std::fs::write(&p, mp3_with_xing(0, 80)).unwrap();
+        let opened = open_decoder(&p);
+        let probed = probe_duration(&p);
+        #[cfg(target_os = "windows")]
+        {
+            let mut d = opened.expect("falls back to Media Foundation");
+            assert_eq!(d.backend(), "media-foundation");
+            use rodio::Source;
+            assert!(d.by_ref().take(10_000).count() > 1_000, "fallback decodes audio");
+            assert!(probed.is_some(), "duration comes from the fallback");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (opened, probed);
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A normal Xing frame count still opens through Symphonia (the guard does not over-reject).
+    #[test]
+    fn xing_header_with_normal_frame_count_still_uses_symphonia() {
+        let p = temp_path("xing-normal.mp3");
+        std::fs::write(&p, mp3_with_xing(80, 80)).unwrap();
+        let d = open_decoder(&p).expect("normal Xing MP3 opens");
+        assert_eq!(d.backend(), "symphonia");
+        let _ = std::fs::remove_file(&p);
     }
 }

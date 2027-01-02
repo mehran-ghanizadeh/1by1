@@ -14,7 +14,7 @@ import com.onebyone.player.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -74,13 +74,49 @@ fun rememberCassetteResources(track: com.onebyone.player.model.TrackItem?): Cass
     return res ?: CassetteStyle(null)
 }
 
+/** Rotation angles (degrees, clockwise) of the left (supply) and right (take-up) reels. */
+data class ReelAngles(val left: Float, val right: Float) {
+    companion object {
+        val ZERO = ReelAngles(0f, 0f)
+    }
+}
+
+/**
+ * Integrates both reel angles like a real cassette: each reel's angular speed is the constant tape
+ * speed divided by its current wound-tape radius (from the progress-driven pack radii).
+ * Pure and deterministic so it can be unit-tested; same formula and constants as Windows.
+ */
+class ReelSpinIntegrator {
+    var leftDeg: Double = 0.0
+        private set
+    var rightDeg: Double = 0.0
+        private set
+
+    val angles: ReelAngles
+        get() = ReelAngles(leftDeg.toFloat(), rightDeg.toFloat())
+
+    fun reset() {
+        leftDeg = 0.0
+        rightDeg = 0.0
+    }
+
+    /** Advances both reels by [dtMs] of wall time at [progress], scaled by [speed]. */
+    fun advance(dtMs: Double, progress: Float, speed: Double) {
+        if (!(dtMs > 0.0)) return
+        val playedSec = dtMs * speed / 1000.0
+        val (wl, wr) = CassetteModel.reelSpeedsDegPerSec(progress)
+        leftDeg = (leftDeg + wl * playedSec).mod(360.0)
+        rightDeg = (rightDeg + wr * playedSec).mod(360.0)
+    }
+}
+
 /**
  * Reel animation clock: advances while playing, freezes on pause, resets to 0 on stop.
- * Returns the current angle in degrees (clockwise).
+ * Returns the current angles in degrees (clockwise).
  */
 @Composable
-fun rememberReelAngle(motion: CassetteMotion, playbackSpeed: Float = 1.0f): Float =
-    rememberReelAngleState(motion, playbackSpeed).value
+fun rememberReelAngle(motion: CassetteMotion, playbackSpeed: Float = 1.0f, progress: () -> Float = { 0f }): ReelAngles =
+    rememberReelAngleState(motion, playbackSpeed, progress).value
 
 /**
  * Same reel clock as [rememberReelAngle], but returned as a [State] so callers can read it in the
@@ -88,25 +124,40 @@ fun rememberReelAngle(motion: CassetteMotion, playbackSpeed: Float = 1.0f): Floa
  * the whole screen on every animation frame while playing, which made list and settings scrolling lag.
  */
 @Composable
-fun rememberReelAngleState(motion: CassetteMotion, playbackSpeed: Float = 1.0f): State<Float> {
-    var elapsedMs by remember { mutableDoubleStateOf(0.0) }
+fun rememberReelAngleState(
+    motion: CassetteMotion,
+    playbackSpeed: Float = 1.0f,
+    progress: () -> Float = { 0f },
+): State<ReelAngles> {
+    var leftDeg by remember { mutableFloatStateOf(0f) }
+    var rightDeg by remember { mutableFloatStateOf(0f) }
+    val spin = remember { ReelSpinIntegrator() }
     val currentSpeed by rememberUpdatedState(playbackSpeed.coerceIn(0.5f, 2.0f).toDouble())
+    val currentProgress by rememberUpdatedState(progress)
     LaunchedEffect(motion) {
         when (motion) {
-            CassetteMotion.Stopped -> elapsedMs = 0.0
+            CassetteMotion.Stopped -> {
+                spin.reset()
+                leftDeg = 0f
+                rightDeg = 0f
+            }
             CassetteMotion.Paused -> {}
             CassetteMotion.Playing -> {
                 var last = -1L
                 while (true) {
                     withFrameNanos { now ->
-                        if (last >= 0L) elapsedMs += ((now - last) / 1_000_000.0) * currentSpeed
+                        if (last >= 0L) {
+                            spin.advance((now - last) / 1_000_000.0, currentProgress(), currentSpeed)
+                            leftDeg = spin.angles.left
+                            rightDeg = spin.angles.right
+                        }
                         last = now
                     }
                 }
             }
         }
     }
-    return remember { derivedStateOf { CassetteModel.reelAngleDeg(elapsedMs) } }
+    return remember { derivedStateOf { ReelAngles(leftDeg, rightDeg) } }
 }
 
 /**
@@ -117,7 +168,7 @@ fun rememberReelAngleState(motion: CassetteMotion, playbackSpeed: Float = 1.0f):
 fun DrawScope.drawCassette(
     res: CassetteStyle,
     progress: Float,
-    angleDeg: Float,
+    angleDeg: ReelAngles,
     shadow: Boolean = false,
 ) {
     val fitted = CassetteModel.fittedCassetteRect(size.width, size.height)
@@ -139,7 +190,7 @@ fun DrawScope.drawCassette(
 fun CassetteImage(
     res: CassetteStyle,
     progress: Float,
-    angleDeg: Float,
+    angleDeg: ReelAngles,
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier) {
@@ -156,7 +207,7 @@ fun CassetteImage(
 fun CassetteImage(
     res: CassetteStyle,
     progress: () -> Float,
-    angleDeg: () -> Float,
+    angleDeg: () -> ReelAngles,
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier) {
@@ -172,7 +223,7 @@ fun CassetteImage(
 fun ExpandedCassette(
     res: CassetteStyle,
     progress: Float,
-    angleDeg: Float,
+    angleDeg: ReelAngles,
     label: CassetteLabel?,
     modifier: Modifier = Modifier,
     showShadow: Boolean = true,
@@ -188,7 +239,7 @@ fun ExpandedCassette(
 fun ExpandedCassette(
     res: CassetteStyle,
     progress: () -> Float,
-    angleDeg: () -> Float,
+    angleDeg: () -> ReelAngles,
     label: CassetteLabel?,
     modifier: Modifier = Modifier,
     showShadow: Boolean = true,

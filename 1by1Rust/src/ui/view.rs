@@ -105,15 +105,15 @@ pub struct PlayerView {
     dancer: crate::ui::dancer::DancerWidget,
     /// Live tape-spool + reel overlay (crop of the cassette), rebuilt when progress or angle changes.
     cassette_overlay: Option<std::sync::Arc<gpui::RenderImage>>,
-    cassette_overlay_key: Option<(u32, u32, u8, u8, u8)>,
+    cassette_overlay_key: Option<(u32, u32, u32, u8, u8, u8)>,
     /// Same overlay at the mini shell's resolution, for the small cassette in the now-playing row
     /// (the full-resolution overlay would be minified ~10x there and look pixelated).
     cassette_overlay_compact: Option<std::sync::Arc<gpui::RenderImage>>,
     cassette_overlay_mini: Option<std::sync::Arc<gpui::RenderImage>>,
     /// Overlay key each cached overlay variant was built for (variants not on screen are not rebuilt).
-    cassette_overlay_full_key: Option<(u32, u32, u8, u8, u8)>,
-    cassette_overlay_compact_key: Option<(u32, u32, u8, u8, u8)>,
-    cassette_overlay_mini_key: Option<(u32, u32, u8, u8, u8)>,
+    cassette_overlay_full_key: Option<(u32, u32, u32, u8, u8, u8)>,
+    cassette_overlay_compact_key: Option<(u32, u32, u32, u8, u8, u8)>,
+    cassette_overlay_mini_key: Option<(u32, u32, u32, u8, u8, u8)>,
     /// Cached size of the now-playing file, so the status bar does not stat the disk every frame.
     now_file_len: std::cell::RefCell<Option<(std::path::PathBuf, Option<u64>)>>,
     /// The cassette is expanded to fill the window width above the seek slider.
@@ -284,6 +284,7 @@ impl PlayerView {
                     let playing = this.state.status() == PlaybackStatus::Playing;
                     let thumb_active = !this.is_embedded() && playing && platform::is_taskbar_thumbnail_active();
                     if thumb_active {
+                        this.cassette.set_tape_progress(this.cassette_tape_progress());
                         this.cassette.advance_with_speed(
                             crate::ui::cassette::Motion::Playing,
                             std::time::Instant::now(),
@@ -3302,7 +3303,8 @@ impl PlayerView {
             tape: self.cassette.current_tape(),
             hub: self.cassette.current_hub(),
             progress,
-            reel_angle_deg: self.cassette.reel_angle(),
+            reel_angle_deg: self.cassette.reel_angles().left,
+            reel_angle_right_deg: self.cassette.reel_angles().right,
             playing: status == PlaybackStatus::Playing,
             has_track,
             elapsed_secs,
@@ -4268,6 +4270,7 @@ impl PlayerView {
         };
         let now = std::time::Instant::now();
         let speed = self.state.speed;
+        self.cassette.set_tape_progress(self.cassette_tape_progress());
         self.cassette.advance_with_speed(motion, now, speed);
         self.sync_cassette_overlay(window, cx);
 
@@ -4322,22 +4325,27 @@ impl PlayerView {
         }
     }
 
-    /// Rebuilds the tape/reel overlay when the playback progress or reel angle changed.
-    fn sync_cassette_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(art) = self.cassette.art.clone() else { return };
+    /// Tape progress [0, 1] shown by the cassette (a seek preview wins over the live position).
+    fn cassette_tape_progress(&self) -> f32 {
         let total = self.state.duration();
-        let progress = if let Some(p) = self.seek_preview {
+        if let Some(p) = self.seek_preview {
             p
         } else if total.is_zero() || self.state.status() == PlaybackStatus::Stopped {
             0.0
         } else {
             (self.state.position().as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
-        };
-        let angle = self.cassette.reel_angle();
+        }
+    }
+
+    /// Rebuilds the tape/reel overlay when the playback progress or either reel angle changed.
+    fn sync_cassette_overlay(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(art) = self.cassette.art.clone() else { return };
+        let progress = self.cassette_tape_progress();
+        let angle = self.cassette.reel_angles();
         let tape = self.cassette.current_tape();
         let model = self.cassette.current_model();
         let hub = self.cassette.current_hub();
-        let key = ((progress.clamp(0.0, 1.0) * 2000.0).round() as u32, (angle * 10.0).round() as u32, tape, model.index(), hub);
+        let key = ((progress.clamp(0.0, 1.0) * 2000.0).round() as u32, (angle.left * 10.0).round() as u32, (angle.right * 10.0).round() as u32, tape, model.index(), hub);
         self.cassette_overlay_key = Some(key);
         // Only rebuild the overlay variants that are actually on screen. Each variant costs
         // milliseconds of vector rasterisation per animation frame, and rebuilding hidden ones

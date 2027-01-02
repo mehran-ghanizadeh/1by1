@@ -573,6 +573,14 @@ unsafe extern "system" fn taskbar_subclass_proc(
             }
         }
         return result;
+    } else if matches!(msg, 0x02E0 | 0x007E | 0x031E) {
+        // WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED:
+        // discard cached DWM bitmaps; DWM will request new ones with current dimensions.
+        let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmInvalidateIconicBitmaps(hwnd);
+        }
+        return result;
     } else if msg == WM_APP_RESYNC_SWAPCHAIN {
         resync_swapchain_to_client(hwnd);
         if ALWAYS_ON_TOP.load(Ordering::Relaxed) {
@@ -938,6 +946,7 @@ static TASKBAR_CASSETTE: Mutex<TaskbarCassetteState> = Mutex::new(TaskbarCassett
         hub: 0,
         progress: 0.0,
         reel_angle_deg: 0.0,
+        reel_angle_right_deg: 0.0,
         playing: false,
         has_track: false,
         elapsed_secs: 0,
@@ -1057,12 +1066,12 @@ fn create_gdi_truetype_font(face_name: &str, px_height: i32, weight: i32) -> win
 fn draw_thumbnail_label_gdi(
     hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
     bits: *mut u8,
-    width: u32,
-    height: u32,
+    layout: crate::ui::cassette::ThumbnailLayout,
     title: &str,
     subtitle: &str,
     has_cover: bool,
 ) {
+    let crate::ui::cassette::ThumbnailLayout { canvas_w, canvas_h, x: offset_x, y: offset_y, w: width, h: height } = layout;
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
@@ -1081,6 +1090,13 @@ fn draw_thumbnail_label_gdi(
     }
 
     // Native 1x ClearType pixel heights with generous descender headroom inside r0/r1.
+    // Shift both text rectangles by whole pixels into the centred canvas.
+    let mut r1 = r1;
+    r0.x += offset_x as f32;
+    r0.y += offset_y as f32;
+    r1.x += offset_x as f32;
+    r1.y += offset_y as f32;
+
     let cream_h = (height as f32) * (136.0 / crate::ui::cassette::SRC_SIZE.1);
     let font0_px = (cream_h * 0.37).round().clamp(9.0, 26.0) as i32;
     let font1_px = (cream_h * 0.31).round().clamp(8.0, 22.0) as i32;
@@ -1142,13 +1158,17 @@ fn draw_thumbnail_label_gdi(
 
         // Restore alpha = 0xFF strictly inside the opaque cream label text bounding box
         // (GDI DrawTextW zeroes the alpha byte of pixels it writes in a 32-bit DIB).
-        let x0 = (r0.x.floor() as i32).clamp(0, width as i32) as u32;
-        let x1 = ((r0.x + r0.w).ceil() as i32).clamp(0, width as i32) as u32;
-        let y0 = (r0.y.floor() as i32).clamp(0, height as i32) as u32;
-        let y1 = ((r1.y + r1.h).ceil() as i32).clamp(0, height as i32) as u32;
-        let buf = std::slice::from_raw_parts_mut(bits, (width as usize) * (height as usize) * 4);
+        let left = offset_x as i32;
+        let top = offset_y as i32;
+        let right = (offset_x + width) as i32;
+        let bottom = (offset_y + height) as i32;
+        let x0 = (r0.x.floor() as i32).clamp(left, right) as u32;
+        let x1 = ((r0.x + r0.w).ceil() as i32).clamp(left, right) as u32;
+        let y0 = (r0.y.floor() as i32).clamp(top, bottom) as u32;
+        let y1 = ((r1.y + r1.h).ceil() as i32).clamp(top, bottom) as u32;
+        let buf = std::slice::from_raw_parts_mut(bits, (canvas_w as usize) * (canvas_h as usize) * 4);
         for y in y0..y1 {
-            let row = (y * width) as usize;
+            let row = (y * canvas_w) as usize;
             for x in x0..x1 {
                 let i = (row + x as usize) * 4;
                 buf[i + 3] = 0xFF;
@@ -1190,6 +1210,7 @@ fn create_bgra_dib_section(
     }
 }
 
+#[cfg(test)]
 fn create_bgra_dib_section_with_label(
     width: u32,
     height: u32,
@@ -1198,7 +1219,19 @@ fn create_bgra_dib_section_with_label(
     subtitle: &str,
     has_cover: bool,
 ) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
-    if width == 0 || height == 0 || bgra.len() != (width as usize * height as usize * 4) {
+    let layout = crate::ui::cassette::ThumbnailLayout { canvas_w: width, canvas_h: height, x: 0, y: 0, w: width, h: height };
+    create_canvas_dib_section_with_label(layout, bgra, title, subtitle, has_cover)
+}
+
+fn create_canvas_dib_section_with_label(
+    layout: crate::ui::cassette::ThumbnailLayout,
+    bgra: &[u8],
+    title: &str,
+    subtitle: &str,
+    has_cover: bool,
+) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    let (width, height) = (layout.canvas_w, layout.canvas_h);
+    if width == 0 || height == 0 || bgra.len() as u64 != (width as u64 * height as u64 * 4) {
         return None;
     }
     let bmi = BITMAPINFO {
@@ -1221,7 +1254,7 @@ fn create_bgra_dib_section_with_label(
             return None;
         }
         std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
-        draw_thumbnail_label_gdi(hbmp, bits as *mut u8, width, height, title, subtitle, has_cover);
+        draw_thumbnail_label_gdi(hbmp, bits as *mut u8, layout, title, subtitle, has_cover);
         Some(hbmp)
     }
 }
@@ -1240,15 +1273,27 @@ fn render_current_taskbar_cassette_dib(
     let art = st.art.clone()?;
     let snap = st.snapshot.clone();
     let cache = st.cache.get_or_insert_with(Default::default);
-    let (w, h, bgra) = cache.render_taskbar_thumbnail(&art, &snap, max_w, max_h)?;
-    create_bgra_dib_section_with_label(w, h, &bgra, &snap.title, &snap.subtitle, snap.cover.is_some())
+    let mut layout = crate::ui::cassette::thumbnail_canvas_layout(max_w, max_h)?;
+    let (w, h, mut bgra) = cache.render_taskbar_thumbnail(&art, &snap, max_w, max_h)?;
+    if record_hover {
+        // DWM can stretch a smaller bitmap across the requested area on some hovers.
+        // Supply the exact requested canvas so the cassette itself can never be stretched.
+        bgra = crate::ui::cassette::center_thumbnail_on_canvas(layout, bgra)?;
+    } else {
+        // Live preview is a full-scale bitmap; keep its existing tightly fitted cassette.
+        layout = crate::ui::cassette::ThumbnailLayout { canvas_w: w, canvas_h: h, x: 0, y: 0, w, h };
+    }
+    create_canvas_dib_section_with_label(layout, &bgra, &snap.title, &snap.subtitle, snap.cover.is_some())
 }
 
 fn handle_dwm_send_iconic_thumbnail(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     use windows::Win32::Graphics::Dwm::DwmSetIconicThumbnail;
-    // Windows packs max width in HIWORD(lParam) and max height in LOWORD(lParam).
-    let max_w = (((lparam.0 as usize) >> 16) & 0xFFFF) as u32;
-    let max_h = ((lparam.0 as usize) & 0xFFFF) as u32;
+    // Always use the dimensions of the current request (HIWORD = width, LOWORD = height).
+    // Animation and state changes only invalidate, so DWM requests every later frame again
+    // and no bitmap is sent before the first request.
+    let Some((max_w, max_h)) = crate::ui::cassette::decode_dwm_thumbnail_size(lparam.0) else {
+        return LRESULT(0);
+    };
     if let Some(hbmp) = render_current_taskbar_cassette_dib(max_w, max_h, true) {
         unsafe {
             let _ = DwmSetIconicThumbnail(hwnd, hbmp, 0);
@@ -1258,21 +1303,33 @@ fn handle_dwm_send_iconic_thumbnail(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     LRESULT(0)
 }
 
+/// Bounds for DWM live preview. A restored window's preview must not exceed its client area.
+fn live_preview_bounds(client: Option<(i32, i32)>) -> (u32, u32) {
+    match client {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let (w, h) = (w as u32, h as u32);
+            if w >= 120 && h >= 80 {
+                (w.min(640), h.min(416))
+            } else {
+                (w.min(480), h.min(312))
+            }
+        }
+        // Minimized windows have no usable client area; retain the existing fallback.
+        _ => (480, 312),
+    }
+}
+
 fn handle_dwm_send_iconic_live_preview(hwnd: HWND) -> LRESULT {
     use windows::Win32::Graphics::Dwm::DwmSetIconicLivePreviewBitmap;
     let mut rc = RECT::default();
-    let (max_w, max_h) = if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok()
+    let client = if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok()
         && !unsafe { IsIconic(hwnd).as_bool() }
-        && (rc.right - rc.left) >= 120
-        && (rc.bottom - rc.top) >= 80
     {
-        (
-            ((rc.right - rc.left) as u32).clamp(160, 640),
-            ((rc.bottom - rc.top) as u32).clamp(104, 416),
-        )
+        Some((rc.right - rc.left, rc.bottom - rc.top))
     } else {
-        (480, 312)
+        None
     };
+    let (max_w, max_h) = live_preview_bounds(client);
     if let Some(hbmp) = render_current_taskbar_cassette_dib(max_w, max_h, false) {
         unsafe {
             let _ = DwmSetIconicLivePreviewBitmap(hwnd, hbmp, None, 0);
@@ -2713,6 +2770,58 @@ mod taskbar_dwm_tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn live_preview_bounds_respect_client_area() {
+        assert_eq!(live_preview_bounds(Some((1000, 800))), (640, 416));
+        assert_eq!(live_preview_bounds(Some((300, 200))), (300, 200));
+        assert_eq!(live_preview_bounds(Some((120, 80))), (120, 80));
+        assert_eq!(live_preview_bounds(Some((100, 60))), (100, 60));
+        assert_eq!(live_preview_bounds(Some((0, 0))), (480, 312));
+        assert_eq!(live_preview_bounds(None), (480, 312));
+    }
+
+    #[test]
+    fn padded_dwm_dib_has_requested_size_and_offset_label() {
+        use windows::Win32::Graphics::Gdi::{BITMAP, GetBitmapBits, GetObjectW};
+        fn read_dib(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> (i32, i32, Vec<u8>) {
+            unsafe {
+                let mut bm = BITMAP::default();
+                let n = GetObjectW(
+                    HGDIOBJ(hbmp.0),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some(&mut bm as *mut BITMAP as *mut c_void),
+                );
+                assert_ne!(n, 0);
+                let mut data = vec![0u8; (bm.bmWidthBytes * bm.bmHeight.abs()) as usize];
+                let got = GetBitmapBits(hbmp, data.len() as i32, data.as_mut_ptr() as *mut c_void);
+                assert_eq!(got as usize, data.len());
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+                (bm.bmWidth, bm.bmHeight.abs(), data)
+            }
+        }
+
+        let art = crate::ui::cassette::CassetteArt::decode_embedded().expect("embedded cassette");
+        let snap = crate::ui::cassette::TaskbarCassetteSnapshot {
+            has_track: true,
+            title: "Title".into(),
+            subtitle: "Artist".into(),
+            ..Default::default()
+        };
+        let mut cache = crate::ui::cassette::CassetteThumbnailCache::default();
+        for (max_w, max_h) in [(320, 180), (200, 300), (200, 130)] {
+            let layout = crate::ui::cassette::thumbnail_canvas_layout(max_w, max_h).unwrap();
+            let (w, h, bgra) = cache.render_taskbar_thumbnail(&art, &snap, max_w, max_h).unwrap();
+            let inner = create_bgra_dib_section_with_label(w, h, &bgra, &snap.title, &snap.subtitle, false).unwrap();
+            let padded_pixels = crate::ui::cassette::center_thumbnail_on_canvas(layout, bgra).unwrap();
+            let padded = create_canvas_dib_section_with_label(layout, &padded_pixels, &snap.title, &snap.subtitle, false).unwrap();
+            let (_, _, inner_data) = read_dib(inner);
+            let (pw, ph, padded_data) = read_dib(padded);
+            assert_eq!((pw as u32, ph as u32), (max_w, max_h));
+            let expected = crate::ui::cassette::center_thumbnail_on_canvas(layout, inner_data).unwrap();
+            assert!(padded_data == expected, "padded DIB differs for {max_w}x{max_h}");
+        }
+    }
+
+    #[test]
     fn should_animate_thumbnail_only_while_playing_and_recently_hovered() {
         let t0 = Instant::now();
         assert!(!should_animate_thumbnail(true, None, t0));
@@ -2765,6 +2874,7 @@ mod taskbar_dwm_tests {
             hub: 0,
             progress: 0.4,
             reel_angle_deg: 15.0,
+            reel_angle_right_deg: 15.0,
             playing: true,
             has_track: true,
             elapsed_secs: 45,

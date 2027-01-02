@@ -26,8 +26,12 @@ object CassetteModel {
     val REEL_LEFT = 287.54f to 287.83f
     val REEL_RIGHT = 690.46f to 285.60f
     const val REEL_DISK_R = 52.2f
-    /** One GIF loop (48 frames x 40 ms) is one full revolution. */
-    const val REEL_REV_MS = 1920f
+    /** Compact Cassette tape speed (4.76 cm/s), same as Windows. */
+    const val TAPE_SPEED_MM_S = 47.6f
+    /** Real outer radius of the tape wound on a hub with (almost) no tape, mm. */
+    const val REAL_HUB_R_MM = 11.0f
+    /** Real outer radius of a fully wound tape pack, mm. */
+    const val REAL_FULL_R_MM = 25.0f
 
     /** Interior of the central viewing window (x0, y0, x1, y1) and its corner radius. */
     val WIN = floatArrayOf(366.5f, 234.0f, 611.5f, 340.0f)
@@ -65,10 +69,29 @@ object CassetteModel {
         return left to right
     }
 
-    /** Reel rotation angle in degrees (clockwise) after [elapsedMs] of playing animation. */
-    fun reelAngleDeg(elapsedMs: Double): Float {
-        val a = (elapsedMs / REEL_REV_MS * 360.0) % 360.0
-        return (if (a < 0) a + 360.0 else a).toFloat()
+    /**
+     * Maps a drawn wound-tape radius (source px, SPOOL_R_MIN..SPOOL_R_MAX) onto the real pack radius
+     * in mm, linearly between the empty hub (11 mm) and the full pack (25 mm). Same as Windows.
+     */
+    fun drawnRadiusToMm(r: Float): Float {
+        val t = ((r - SPOOL_R_MIN) / (SPOOL_R_MAX - SPOOL_R_MIN)).coerceIn(0f, 1f)
+        return REAL_HUB_R_MM + t * (REAL_FULL_R_MM - REAL_HUB_R_MM)
+    }
+
+    /**
+     * Angular speed (degrees per second, clockwise) of a reel whose wound tape has outer radius [r]
+     * (source px): omega = v / r, with the tape moving at a constant 47.6 mm/s.
+     */
+    fun reelSpeedDegPerSec(r: Float): Float =
+        Math.toDegrees((TAPE_SPEED_MM_S / drawnRadiusToMm(r)).toDouble()).toFloat()
+
+    /**
+     * Angular speeds (deg/s) of the left (supply) and right (take-up) reels at tape progress [p].
+     * Uses the same [spoolRadii] that draw the wound tape, so the spin matches the visible packs.
+     */
+    fun reelSpeedsDegPerSec(p: Float): Pair<Float, Float> {
+        val (rl, rr) = spoolRadii(p)
+        return reelSpeedDegPerSec(rl) to reelSpeedDegPerSec(rr)
     }
 
     /** Playback progress in [0, 1] driving the spools; a seek preview wins over the live position. */
@@ -80,57 +103,33 @@ object CassetteModel {
 
     /** Text box for ruled line N (0 or 1), relative to the fitted cassette rectangle. */
     fun labelLineRect(cassette: CRect, line: Int): CRect {
-        val yLine = RULED_LINES[line.coerceIn(0, 1)][2]
         val (x0, x1) = LABEL_TEXT_X
-        val top = if (line == 0) 72f else 121f
-        // Title sits slightly lower now that the ruled lines are gone (bottom edge 114 -> 120).
-        val bottomEdge = if (line == 0) 120f else yLine
+        // Same vertical bounds as Windows LABEL_LINE_Y.
+        val top = if (line == 0) 86f else 136f
+        val bottomEdge = if (line == 0) 130f else 178f
         val sx = cassette.w / SRC_W
         val sy = cassette.h / SRC_H
         return CRect(cassette.x + x0 * sx, cassette.y + top * sy, (x1 - x0) * sx, (bottomEdge - top) * sy)
     }
 
-    /** Vertical shift (source px) of the label overlay for models whose label strip is at the bottom. */
-    const val BOTTOM_LABEL_DY = 404f
-    /** Side of the cover thumbnail when it sits on the bottom label strip. */
-    const val BOTTOM_LABEL_COVER_SIDE = 76f
-
+    /** Every model writes the track title / artist on its top label area, far above the bottom trapezoid. */
     /**
      * v1.0.15: both label text lines are drawn slightly lower so they sit comfortably inside the label
      * band with balanced padding (source px).
      */
-    const val LABEL_TEXT_DY = 6f
-    /** Extra downward shift of the text on METAL_SUNBURST's bottom strip (centres the two lines in it). */
-    const val BOTTOM_LABEL_TEXT_DY = 6f
+    /** Windows has no extra downward offset, so the label text uses the Windows bounds directly. */
+    const val LABEL_TEXT_DY = 0f
 
-    private fun shiftDown(cassette: CRect, r: CRect, style: CassetteShellStyle): CRect {
-        val sy = cassette.h / SRC_H
-        val dy = if (style.labelAtBottom) BOTTOM_LABEL_DY + BOTTOM_LABEL_TEXT_DY else LABEL_TEXT_DY
-        return CRect(r.x, r.y + dy * sy, r.w, r.h)
+    fun labelLineRect(cassette: CRect, line: Int, style: CassetteShellStyle): CRect {
+        val r = labelLineRect(cassette, line)
+        return CRect(r.x, r.y + LABEL_TEXT_DY * cassette.h / SRC_H, r.w, r.h)
     }
 
-    fun labelLineRect(cassette: CRect, line: Int, style: CassetteShellStyle): CRect =
-        shiftDown(cassette, labelLineRect(cassette, line), style)
-
-    fun labelCoverRect(cassette: CRect, style: CassetteShellStyle): CRect {
-        val r = labelCoverRect(cassette)
-        if (!style.labelAtBottom) return r
-        val sy = cassette.h / SRC_H
-        val side = BOTTOM_LABEL_COVER_SIDE * cassette.w / SRC_W
-        // Vertically centred on the two shifted text lines.
-        val cy = r.y + (r.h / 2f) + (BOTTOM_LABEL_DY + BOTTOM_LABEL_TEXT_DY) * sy + 2f * sy
-        return CRect(r.x + 6f * cassette.w / SRC_W, cy - side / 2f, side, side * r.h / r.w)
-    }
+    fun labelCoverRect(cassette: CRect, style: CassetteShellStyle): CRect = labelCoverRect(cassette)
 
     fun labelLineRectFor(cassette: CRect, line: Int, hasCover: Boolean, style: CassetteShellStyle): CRect {
         val r = labelLineRectFor(cassette, line, hasCover)
-        val shifted = shiftDown(cassette, r, style)
-        if (!style.labelAtBottom) return shifted
-        if (!hasCover) return shifted
-        val cover = labelCoverRect(cassette, style)
-        val left = cover.x + cover.w + LABEL_COVER_GAP * cassette.w / SRC_W
-        val right = labelLineRect(cassette, line).let { it.x + it.w }
-        return CRect(left, shifted.y, max(right - left, 0f), shifted.h)
+        return CRect(r.x, r.y + LABEL_TEXT_DY * cassette.h / SRC_H, r.w, r.h)
     }
 
     fun labelCoverRect(cassette: CRect): CRect {
@@ -155,7 +154,7 @@ object CassetteModel {
 
     /** Font size (px) for a label line, proportional to the rendered cassette height, bounded. */
     fun labelFontPx(cassetteH: Float, line: Int): Float {
-        val frac = if (line == 0) 30f / SRC_H else 25f / SRC_H
+        val frac = if (line == 0) 34f / SRC_H else 28f / SRC_H
         return (cassetteH * frac).coerceIn(7f, 64f)
     }
 

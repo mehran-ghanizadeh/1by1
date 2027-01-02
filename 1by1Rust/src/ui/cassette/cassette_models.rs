@@ -815,7 +815,7 @@ pub fn render_model_overlay(
     full_w: u32,
     full_h: u32,
     progress: f32,
-    angle_deg: f32,
+    angle_deg: impl Into<super::super::ReelAngles>,
     tape_idx: u8,
     model: CassetteModel,
     hub: u8,
@@ -826,13 +826,13 @@ pub fn render_model_overlay(
     let ow = (((ox1 - ox0) / sx).round() as u32).max(1);
     let oh = (((oy1 - oy0) / sy).round() as u32).max(1);
     let cv = if full_w <= 360 {
-        let raw = overlay_canvas(ow * 2, oh * 2, progress, angle_deg, 1.15, tape_idx, model, hub);
+        let raw = overlay_canvas(ow * 2, oh * 2, progress, angle_deg.into(), 1.15, tape_idx, model, hub);
         let mut down = downsample_area(&raw, ow, oh);
         let sigma = if full_w <= 180 { 0.45 } else { 0.35 };
         gaussian_soften_premul(&mut down, sigma);
         down
     } else {
-        overlay_canvas(ow, oh, progress, angle_deg, 1.0, tape_idx, model, hub)
+        overlay_canvas(ow, oh, progress, angle_deg.into(), 1.0, tape_idx, model, hub)
     };
     (ow, oh, cv.to_premul_bgra())
 }
@@ -841,7 +841,7 @@ fn overlay_canvas(
     ow: u32,
     oh: u32,
     progress: f32,
-    angle_deg: f32,
+    angle_deg: impl Into<super::super::ReelAngles>,
     aa_scale: f32,
     tape_idx: u8,
     model: CassetteModel,
@@ -853,7 +853,9 @@ fn overlay_canvas(
     let m = Map { sx, sy, aa: (sx * sy).sqrt() * aa_scale };
     let mut cv = Canvas::new(ow, oh);
     let (rl, rr) = spool_radii(progress);
-    let (sn, cs) = angle_deg.to_radians().sin_cos();
+    let angles = angle_deg.into();
+    let (sn_l, cs_l) = angles.left.to_radians().sin_cos();
+    let (sn_r, cs_r) = angles.right.to_radians().sin_cos();
     let paths = traced_paths();
     let outer_margin = 4.0 + m.aa;
     let mut ro = Rows::new();
@@ -916,7 +918,8 @@ fn overlay_canvas(
             // Drawn IN FRONT of the tape. The 3 sector cutouts stay transparent so the tape
             // pack (or the smoky interior when the spool is small) shows through them.
             if model == CassetteModel::GoldReel {
-                for (cx, cy) in [REEL_LEFT, REEL_RIGHT] {
+                for (is_left, (cx, cy)) in [(true, REEL_LEFT), (false, REEL_RIGHT)] {
+                    let (sn, cs) = if is_left { (sn_l, cs_l) } else { (sn_r, cs_r) };
                     let dx = px - cx;
                     let dy = py - cy;
                     let d = dx.hypot(dy);
@@ -956,7 +959,8 @@ fn overlay_canvas(
                 let gr = rr.clamp(hub_r, 170.0);
                 let below_label = band(&m, py, 196.0, 426.0);
                 let in_window = if px > 78.0 && px < 900.0 { 1.0 } else { 0.0 };
-                for (cx, cy, tape_r) in [(REEL_LEFT.0, REEL_LEFT.1, gl), (REEL_RIGHT.0, REEL_RIGHT.1, gr)] {
+                for (is_left, cx, cy, tape_r) in [(true, REEL_LEFT.0, REEL_LEFT.1, gl), (false, REEL_RIGHT.0, REEL_RIGHT.1, gr)] {
+                    let (sn, cs) = if is_left { (sn_l, cs_l) } else { (sn_r, cs_r) };
                     let dx = px - cx;
                     let dy = py - cy;
                     let d = dx.hypot(dy);
@@ -1005,7 +1009,8 @@ fn overlay_canvas(
             }
 
             // Spinning reels (same delicate 6-tooth hubs as Classic).
-            for (cx, cy) in [REEL_LEFT, REEL_RIGHT] {
+            for (is_left, (cx, cy)) in [(true, REEL_LEFT), (false, REEL_RIGHT)] {
+                let (sn, cs) = if is_left { (sn_l, cs_l) } else { (sn_r, cs_r) };
                 let dx = px - cx;
                 let dy = py - cy;
                 let d = dx.hypot(dy);
@@ -1047,12 +1052,12 @@ pub fn composite_model_overlay(
     tw: u32,
     th: u32,
     progress: f32,
-    angle_deg: f32,
+    angle_deg: impl Into<super::super::ReelAngles>,
     tape_idx: u8,
     model: CassetteModel,
     hub: u8,
 ) {
-    let (ow, oh, ov) = render_model_overlay(tw, th, progress, angle_deg, tape_idx, model, hub);
+    let (ow, oh, ov) = render_model_overlay(tw, th, progress, angle_deg.into(), tape_idx, model, hub);
     let sx = tw as f32 / LW;
     let sy = th as f32 / LH;
     let dx0 = (WIDE_OVERLAY_SRC.0 * sx).round() as u32;

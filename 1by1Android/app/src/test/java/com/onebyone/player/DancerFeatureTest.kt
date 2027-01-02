@@ -139,7 +139,7 @@ class DancerFeatureTest {
         assertTrue(mainScreen.contains("if (DancerCatalog.isDancer(settings.dancerId))"))
         assertTrue(mainScreen.contains("ExpandedDancer("))
         assertTrue(mainScreen.contains("detectTapGestures(onDoubleTap = { cassetteExpanded = false })"))
-        assertTrue(mainScreen.contains("rememberReelAngleState(cassetteMotion, playbackSpeed)"))
+        assertTrue(mainScreen.contains("rememberReelAngleState(cassetteMotion, playbackSpeed, cassetteProgressProvider)"))
 
         // Mini cassette row uses CassetteImage unconditionally (never ExpandedDancer).
         val miniIdx = mainScreen.indexOf("CassetteImage(")

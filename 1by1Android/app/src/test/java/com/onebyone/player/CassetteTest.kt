@@ -8,6 +8,8 @@ import com.onebyone.player.ui.cassette.CassettePalette
 import com.onebyone.player.ui.cassette.CassetteStyle
 import com.onebyone.player.ui.cassette.CassetteVector
 import com.onebyone.player.ui.cassette.CRect
+import com.onebyone.player.ui.cassette.ReelAngles
+import com.onebyone.player.ui.cassette.ReelSpinIntegrator
 import com.onebyone.player.ui.cassette.TrackColorHash
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,12 +66,85 @@ class CassetteTest {
         assertEquals(1f, CassetteModel.progress(0, 0, 1.5f, false), 1e-4f)
     }
 
+    private fun rpm(degPerSec: Float) = degPerSec / 6f
+
     @Test
-    fun reelAngleCompletesTurnPerGifLoop() {
-        assertEquals(0f, CassetteModel.reelAngleDeg(0.0), 1e-3f)
-        assertEquals(180f, CassetteModel.reelAngleDeg(960.0), 1e-2f)
-        assertEquals(0f, CassetteModel.reelAngleDeg(1920.0), 1e-2f)
-        assertEquals(90f, CassetteModel.reelAngleDeg(1920.0 * 4 + 480.0), 1e-2f)
+    fun reelSpeedMatchesRealCassetteRpmAtEmptyAndFullPacks() {
+        val empty = rpm(CassetteModel.reelSpeedDegPerSec(CassetteModel.SPOOL_R_MIN))
+        val full = rpm(CassetteModel.reelSpeedDegPerSec(CassetteModel.SPOOL_R_MAX))
+        assertEquals(41.3f, empty, 0.2f)
+        assertEquals(18.2f, full, 0.2f)
+        assertEquals(11.0f, CassetteModel.drawnRadiusToMm(CassetteModel.SPOOL_R_MIN), 1e-4f)
+        assertEquals(25.0f, CassetteModel.drawnRadiusToMm(CassetteModel.SPOOL_R_MAX), 1e-4f)
+        for (i in 0..20) {
+            val (l, r) = CassetteModel.reelSpeedsDegPerSec(i / 20f)
+            for (w in listOf(l, r)) assertTrue("rpm " + rpm(w), rpm(w) in 18.0f..41.5f)
+        }
+    }
+
+    @Test
+    fun takeUpReelIsFastAtStartAndSlowAtEndSupplyOpposite() {
+        val (l0, r0) = CassetteModel.reelSpeedsDegPerSec(0f)
+        val (l1, r1) = CassetteModel.reelSpeedsDegPerSec(1f)
+        assertTrue(r0 > r1)
+        assertTrue(l1 > l0)
+        val realRatio = CassetteModel.REAL_FULL_R_MM / CassetteModel.REAL_HUB_R_MM
+        assertEquals(realRatio, r0 / l0, 1e-3f)
+        assertEquals(realRatio, l1 / r1, 1e-3f)
+        val (lm, rm) = CassetteModel.reelSpeedsDegPerSec(0.5f)
+        assertEquals(lm, rm, 1e-3f)
+        var prev = CassetteModel.reelSpeedsDegPerSec(0f)
+        for (i in 1..50) {
+            val cur = CassetteModel.reelSpeedsDegPerSec(i / 50f)
+            assertTrue(cur.second < prev.second && cur.first > prev.first)
+            prev = cur
+        }
+    }
+
+    @Test
+    fun reelSpinIntegratorFollowsPackRadiiSpeedAndPause() {
+        fun spin(p: Float, ms: Int, speed: Double = 1.0): ReelSpinIntegrator {
+            val s = ReelSpinIntegrator()
+            repeat(ms / 10) { s.advance(10.0, p, speed) }
+            return s
+        }
+        val start = spin(0f, 1000).angles
+        assertTrue(start.right > start.left * 2f)
+        assertEquals(CassetteModel.reelSpeedsDegPerSec(0f).second, start.right, 0.5f)
+        assertEquals(CassetteModel.reelSpeedsDegPerSec(0f).first, start.left, 0.5f)
+        val end = spin(1f, 1000).angles
+        assertTrue(end.left > end.right * 2f)
+        val half = spin(0f, 1000, 0.5).angles
+        assertEquals(start.right, half.right * 2f, 0.5f)
+        assertEquals(start.left, half.left * 2f, 0.5f)
+        // Pause = no advances: angles stay frozen; afterwards spinning resumes.
+        val s = spin(0.3f, 500)
+        val frozen = s.angles
+        assertEquals(frozen, s.angles)
+        s.advance(100.0, 0.3f, 1.0)
+        assertTrue(s.angles.left > frozen.left && s.angles.right > frozen.right)
+        // Long play stays wrapped in [0, 360).
+        val lng = spin(0f, 60_000).angles
+        assertTrue(lng.left in 0f..360f && lng.right in 0f..360f && lng.left < 360f && lng.right < 360f)
+        s.reset()
+        assertEquals(ReelAngles.ZERO, s.angles)
+    }
+
+    /** Cross-platform parity table: (progress, left deg/s, right deg/s), identical in the Windows Rust tests. */
+    @Test
+    fun reelSpeedsMatchWindowsParityTable() {
+        val table = listOf(
+            Triple(0.00f, 109.091f, 247.934f),
+            Triple(0.25f, 121.906f, 172.759f),
+            Triple(0.50f, 140.767f, 140.767f),
+            Triple(0.75f, 172.759f, 121.906f),
+            Triple(1.00f, 247.934f, 109.091f),
+        )
+        for ((p, l, r) in table) {
+            val (al, ar) = CassetteModel.reelSpeedsDegPerSec(p)
+            assertEquals("left p=" + p, l, al, 0.01f)
+            assertEquals("right p=" + p, r, ar, 0.01f)
+        }
     }
 
     @Test
@@ -119,8 +194,8 @@ class CassetteTest {
             assertEquals(165f, a.x, 1e-3f)
             assertEquals(813f, a.right, 1e-3f)
         }
-        assertEquals(120f, CassetteModel.labelLineRect(fitted, 0).bottom, 1e-3f)
-        assertEquals(161f, CassetteModel.labelLineRect(fitted, 1).bottom, 1e-3f)
+        assertEquals(130f, CassetteModel.labelLineRect(fitted, 0).bottom, 1e-3f)
+        assertEquals(178f, CassetteModel.labelLineRect(fitted, 1).bottom, 1e-3f)
     }
 
     @Test
@@ -149,7 +224,7 @@ class CassetteTest {
         assertEquals(half.x + 46f, cover.x, 1e-3f)
         assertEquals(50f, cover.w, 1e-3f)
         assertEquals(4f, CassetteModel.labelCoverRadiusPx(half.h), 1e-3f)
-        assertTrue(abs(CassetteModel.labelFontPx(636f, 0) - 30f) < 1e-3f)
+        assertTrue(abs(CassetteModel.labelFontPx(636f, 0) - 34f) < 1e-3f)
     }
 
     @Test

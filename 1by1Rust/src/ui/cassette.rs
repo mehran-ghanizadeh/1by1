@@ -678,6 +678,11 @@ pub struct CassetteWidget {
     frame: usize,
     /// Animation time accumulated while playing.
     elapsed: Duration,
+    /// Accumulated clockwise rotation of the left (supply) and right (take-up) reels, degrees.
+    reel_left_deg: f32,
+    reel_right_deg: f32,
+    /// Tape progress [0, 1] that sets the wound-tape pack radii, hence each reel's spin speed.
+    tape_progress: f32,
     last_tick: Option<Instant>,
     decode_started: bool,
     /// Hash-derived plastic-shell colour currently shown.
@@ -705,6 +710,9 @@ impl Default for CassetteWidget {
             loads: 0,
             frame: 0,
             elapsed: Duration::ZERO,
+            reel_left_deg: 0.0,
+            reel_right_deg: 0.0,
+            tape_progress: 0.0,
             last_tick: None,
             decode_started: false,
             shell: CassetteShellColor::SLATE,
@@ -808,6 +816,12 @@ impl CassetteWidget {
         self.advance_with_speed(motion, now, 1.0)
     }
 
+    /// Sets the tape progress [0, 1] used for the next advances: each reel's angular speed is the
+    /// constant tape speed divided by that reel's current wound-tape radius.
+    pub fn set_tape_progress(&mut self, progress: f32) {
+        self.tape_progress = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
     /// Advances the animation according to playback state, scaling reel rotation by Equalizer speed.
     pub fn advance_with_speed(&mut self, motion: Motion, now: Instant, speed: f32) -> bool {
         let before = self.frame;
@@ -816,7 +830,11 @@ impl CassetteWidget {
                 if let Some(last) = self.last_tick {
                     let dt = now.saturating_duration_since(last);
                     let s = if speed.is_finite() { speed.clamp(0.2, 5.0) } else { 1.0 };
-                    self.elapsed += Duration::from_secs_f64(dt.as_secs_f64() * s as f64);
+                    let played = dt.as_secs_f64() * s as f64;
+                    self.elapsed += Duration::from_secs_f64(played);
+                    let (wl, wr) = reel_speeds_deg_per_sec(self.tape_progress);
+                    self.reel_left_deg = (self.reel_left_deg + wl * played as f32).rem_euclid(360.0);
+                    self.reel_right_deg = (self.reel_right_deg + wr * played as f32).rem_euclid(360.0);
                 }
                 self.last_tick = Some(now);
                 if let Some(art) = &self.art {
@@ -829,6 +847,8 @@ impl CassetteWidget {
             Motion::Stopped => {
                 self.last_tick = None;
                 self.elapsed = Duration::ZERO;
+                self.reel_left_deg = 0.0;
+                self.reel_right_deg = 0.0;
                 self.frame = 0;
             }
         }
@@ -882,9 +902,9 @@ impl CassetteWidget {
         self.requested = Some((self.hue, self.shell, self.model));
     }
 
-    /// Current reel rotation angle in degrees.
-    pub fn reel_angle(&self) -> f32 {
-        reel_angle_deg(self.elapsed)
+    /// Current rotation angles (degrees, clockwise) of the left and right reels.
+    pub fn reel_angles(&self) -> ReelAngles {
+        ReelAngles { left: self.reel_left_deg, right: self.reel_right_deg }
     }
 
     #[cfg(test)]
@@ -1057,15 +1077,18 @@ mod tests {
         assert_eq!(wdg.frame, 0);
         wdg.advance(Motion::Playing, t0 + Duration::from_millis(85));
         assert_eq!(wdg.frame, 0);
-        assert!((wdg.reel_angle() - reel_angle_deg(Duration::from_millis(85))).abs() < 1e-3);
+        // No progress set: p = 0, so the right take-up reel is on its (almost) empty hub.
+        let (_, w_right0) = reel_speeds_deg_per_sec(0.0);
+        assert!((wdg.reel_angles().right - w_right0 * 0.085).abs() < 1e-2);
+        assert!(wdg.reel_angles().right > wdg.reel_angles().left);
         // Paused: frozen on the current frame, and the pause gap is not counted.
         wdg.advance(Motion::Paused, t0 + Duration::from_millis(90));
         wdg.advance(Motion::Paused, t0 + Duration::from_secs(5));
-        let frozen = wdg.reel_angle();
+        let frozen = wdg.reel_angles();
         wdg.advance(Motion::Playing, t0 + Duration::from_secs(6));
-        assert_eq!(wdg.reel_angle(), frozen);
+        assert_eq!(wdg.reel_angles(), frozen);
         wdg.advance(Motion::Playing, t0 + Duration::from_secs(6) + Duration::from_millis(40));
-        assert!(wdg.reel_angle() > frozen);
+        assert!(wdg.reel_angles().right > frozen.right && wdg.reel_angles().left > frozen.left);
         // Stopped: back to frame 0.
         wdg.advance(Motion::Stopped, t0 + Duration::from_secs(7));
         assert_eq!(wdg.frame, 0);
@@ -1361,8 +1384,6 @@ pub const REEL_LEFT: (f32, f32) = (287.54, 287.83);
 pub const REEL_RIGHT: (f32, f32) = (690.46, 285.60);
 /// Pixels within this radius of a reel centre belong to the rotating reel.
 const REEL_DISK_R: f32 = 52.2;
-/// One GIF loop (48 frames x 40 ms) is one full revolution.
-const REEL_REV_MS: f32 = 1920.0;
 
 /// Interior of the central viewing window, source pixels (extended by ~1 px so the blurred
 /// tape rim baked into the frame is covered too). The dark-purple frame stays outside.
@@ -1393,10 +1414,51 @@ pub fn spool_radii(p: f32) -> (f32, f32) {
     (left, right)
 }
 
-/// Reel rotation angle in degrees (clockwise) after `elapsed` of playing animation.
-pub fn reel_angle_deg(elapsed: Duration) -> f32 {
-    let ms = elapsed.as_secs_f32() * 1000.0;
-    (ms / REEL_REV_MS * 360.0).rem_euclid(360.0)
+/// Rotation angles (degrees, clockwise) of the left and right cassette reels.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct ReelAngles {
+    pub left: f32,
+    pub right: f32,
+}
+
+impl ReelAngles {
+    /// Both reels at the same angle (used by tests and static artwork).
+    pub const fn both(angle: f32) -> Self {
+        Self { left: angle, right: angle }
+    }
+}
+
+impl From<f32> for ReelAngles {
+    fn from(angle: f32) -> Self {
+        Self::both(angle)
+    }
+}
+
+/// Compact Cassette tape speed (4.76 cm/s).
+pub const TAPE_SPEED_MM_S: f32 = 47.6;
+/// Real outer radius of the tape wound on a hub with (almost) no tape, mm.
+pub const REAL_HUB_R_MM: f32 = 11.0;
+/// Real outer radius of a fully wound tape pack, mm.
+pub const REAL_FULL_R_MM: f32 = 25.0;
+
+/// Maps a drawn wound-tape radius (source px, SPOOL_R_MIN..SPOOL_R_MAX) onto the real
+/// pack radius in mm, linearly between the empty hub (11 mm) and the full pack (25 mm).
+pub fn drawn_radius_to_mm(r: f32) -> f32 {
+    let t = ((r - SPOOL_R_MIN) / (SPOOL_R_MAX - SPOOL_R_MIN)).clamp(0.0, 1.0);
+    REAL_HUB_R_MM + t * (REAL_FULL_R_MM - REAL_HUB_R_MM)
+}
+
+/// Angular speed (degrees per second, clockwise) of a reel whose wound tape has outer radius `r`
+/// (source px): omega = v / r, with the tape moving at a constant 47.6 mm/s.
+pub fn reel_speed_deg_per_sec(r: f32) -> f32 {
+    (TAPE_SPEED_MM_S / drawn_radius_to_mm(r)).to_degrees()
+}
+
+/// Angular speeds (deg/s) of the left (supply) and right (take-up) reels at tape progress `p`.
+/// Uses the same `spool_radii` that draw the wound tape, so the spin matches the visible packs.
+pub fn reel_speeds_deg_per_sec(p: f32) -> (f32, f32) {
+    let (rl, rr) = spool_radii(p);
+    (reel_speed_deg_per_sec(rl), reel_speed_deg_per_sec(rr))
 }
 
 fn rrect_sd(px: f32, py: f32, r: (f32, f32, f32, f32), rad: f32) -> f32 {
@@ -1417,45 +1479,45 @@ impl CassetteArt {
     /// Contains the window interior with the two wound-tape rolls for `progress`, plus both
     /// reels rotated clockwise by `angle_deg`. Everything else is transparent.
     #[cfg(test)]
-    pub fn overlay_bgra(&self, progress: f32, angle_deg: f32) -> (u32, u32, Vec<u8>) {
-        self.overlay_tape_bgra(progress, angle_deg, DEFAULT_TAPE)
+    pub fn overlay_bgra(&self, progress: f32, angle_deg: impl Into<ReelAngles>) -> (u32, u32, Vec<u8>) {
+        self.overlay_tape_bgra(progress, angle_deg.into(), DEFAULT_TAPE)
     }
 
     /// Full-resolution overlay with tape-pack colour tape (index into TAPE_PALETTE).
-    pub fn overlay_tape_bgra(&self, progress: f32, angle_deg: f32, tape: u8) -> (u32, u32, Vec<u8>) {
-        cassette_vector::render_overlay_bgra(SRC_W, SRC_H, progress, angle_deg, tape, 0)
+    pub fn overlay_tape_bgra(&self, progress: f32, angle_deg: impl Into<ReelAngles>, tape: u8) -> (u32, u32, Vec<u8>) {
+        cassette_vector::render_overlay_bgra(SRC_W, SRC_H, progress, angle_deg.into(), tape, 0)
     }
 
     /// Full-resolution overlay for a body model.
-    pub fn overlay_model_image(&self, progress: f32, angle_deg: f32, tape: u8, model: CassetteModel, hub: u8) -> Arc<RenderImage> {
-        let (w, h, buf) = cassette_vector::render_model_overlay_bgra(SRC_W, SRC_H, progress, angle_deg, tape, model, hub);
+    pub fn overlay_model_image(&self, progress: f32, angle_deg: impl Into<ReelAngles>, tape: u8, model: CassetteModel, hub: u8) -> Arc<RenderImage> {
+        let (w, h, buf) = cassette_vector::render_model_overlay_bgra(SRC_W, SRC_H, progress, angle_deg.into(), tape, model, hub);
         overlay_render_image(w, h, buf)
     }
 
     /// Compact mipmap overlay for a body model.
-    pub fn overlay_model_compact_image(&self, progress: f32, angle_deg: f32, tape: u8, model: CassetteModel, hub: u8) -> Arc<RenderImage> {
-        let (w, h, buf) = cassette_vector::render_model_overlay_bgra(COMPACT_W, COMPACT_H, progress, angle_deg, tape, model, hub);
+    pub fn overlay_model_compact_image(&self, progress: f32, angle_deg: impl Into<ReelAngles>, tape: u8, model: CassetteModel, hub: u8) -> Arc<RenderImage> {
+        let (w, h, buf) = cassette_vector::render_model_overlay_bgra(COMPACT_W, COMPACT_H, progress, angle_deg.into(), tape, model, hub);
         overlay_render_image(w, h, buf)
     }
 
     /// Mini-resolution overlay for a body model.
-    pub fn overlay_model_mini_image(&self, progress: f32, angle_deg: f32, tape: u8, model: CassetteModel, hub: u8) -> Arc<RenderImage> {
-        let (w, h, buf) = cassette_vector::render_model_overlay_bgra(MINI_W, MINI_H, progress, angle_deg, tape, model, hub);
+    pub fn overlay_model_mini_image(&self, progress: f32, angle_deg: impl Into<ReelAngles>, tape: u8, model: CassetteModel, hub: u8) -> Arc<RenderImage> {
+        let (w, h, buf) = cassette_vector::render_model_overlay_bgra(MINI_W, MINI_H, progress, angle_deg.into(), tape, model, hub);
         overlay_render_image(w, h, buf)
     }
 
     #[allow(dead_code)]
 
     /// Overlay as a GPUI image.
-    pub fn overlay_image(&self, progress: f32, angle_deg: f32, tape: u8) -> Arc<RenderImage> {
-        let (w, h, buf) = self.overlay_tape_bgra(progress, angle_deg, tape);
+    pub fn overlay_image(&self, progress: f32, angle_deg: impl Into<ReelAngles>, tape: u8) -> Arc<RenderImage> {
+        let (w, h, buf) = self.overlay_tape_bgra(progress, angle_deg.into(), tape);
         overlay_render_image(w, h, buf)
     }
 
     /// Compact mipmap overlay (COMPACT_W x COMPACT_H scale) for small floating cassette sizes.
     #[allow(dead_code)]
-    pub fn overlay_compact_image(&self, progress: f32, angle_deg: f32, tape: u8) -> Arc<RenderImage> {
-        let (w, h, buf) = cassette_vector::render_overlay_bgra(COMPACT_W, COMPACT_H, progress, angle_deg, tape, 0);
+    pub fn overlay_compact_image(&self, progress: f32, angle_deg: impl Into<ReelAngles>, tape: u8) -> Arc<RenderImage> {
+        let (w, h, buf) = cassette_vector::render_overlay_bgra(COMPACT_W, COMPACT_H, progress, angle_deg.into(), tape, 0);
         overlay_render_image(w, h, buf)
     }
 
@@ -1464,15 +1526,15 @@ impl CassetteArt {
     /// same light blur as the mini shell) to the mini shell's scale (MINI_W x MINI_H for
     /// the whole cassette), so GPUI only minifies it slightly instead of ~10x.
     #[cfg(test)]
-    pub fn overlay_mini_bgra(&self, progress: f32, angle_deg: f32) -> (u32, u32, Vec<u8>) {
-        cassette_vector::render_overlay_bgra(MINI_W, MINI_H, progress, angle_deg, DEFAULT_TAPE, 0)
+    pub fn overlay_mini_bgra(&self, progress: f32, angle_deg: impl Into<ReelAngles>) -> (u32, u32, Vec<u8>) {
+        cassette_vector::render_overlay_bgra(MINI_W, MINI_H, progress, angle_deg.into(), DEFAULT_TAPE, 0)
     }
 
     #[allow(dead_code)]
 
     /// Mini-resolution overlay as a GPUI image.
-    pub fn overlay_mini_image(&self, progress: f32, angle_deg: f32, tape: u8) -> Arc<RenderImage> {
-        let (w, h, buf) = cassette_vector::render_overlay_bgra(MINI_W, MINI_H, progress, angle_deg, tape, 0);
+    pub fn overlay_mini_image(&self, progress: f32, angle_deg: impl Into<ReelAngles>, tape: u8) -> Arc<RenderImage> {
+        let (w, h, buf) = cassette_vector::render_overlay_bgra(MINI_W, MINI_H, progress, angle_deg.into(), tape, 0);
         overlay_render_image(w, h, buf)
     }
 }
@@ -1534,15 +1596,145 @@ mod spool_tests {
         slow.advance_with_speed(Motion::Playing, t1, 0.5);
         normal.advance_with_speed(Motion::Playing, t1, 1.0);
         fast.advance_with_speed(Motion::Playing, t1, 1.5);
-        assert!((slow.reel_angle() * 2.0 - normal.reel_angle()).abs() < 0.2);
-        assert!((normal.reel_angle() * 1.5 - fast.reel_angle()).abs() < 0.2);
+        for pick in [|a: ReelAngles| a.left, |a: ReelAngles| a.right] {
+            assert!((pick(slow.reel_angles()) * 2.0 - pick(normal.reel_angles())).abs() < 0.2);
+            assert!((pick(normal.reel_angles()) * 1.5 - pick(fast.reel_angles())).abs() < 0.2);
+        }
+    }
+
+
+    fn rpm_of(deg_per_sec: f32) -> f32 {
+        deg_per_sec / 6.0
+    }
+
+    /// Spins the widget for the given wall time in 10 ms steps at the given progress and speed.
+    fn spin(w: &mut CassetteWidget, t0: Instant, from_ms: u64, ms: u64, progress: f32, speed: f32) {
+        w.set_tape_progress(progress);
+        let mut t = from_ms;
+        while t < from_ms + ms {
+            t += 10;
+            w.advance_with_speed(Motion::Playing, t0 + Duration::from_millis(t), speed);
+        }
+    }
+
+/// Cross-platform parity table: (progress, left deg/s, right deg/s), identical in the Android tests.
+    #[test]
+    fn reel_speeds_match_android_parity_table() {
+        let table = [
+            (0.00f32, 109.091f32, 247.934f32),
+            (0.25, 121.906, 172.759),
+            (0.50, 140.767, 140.767),
+            (0.75, 172.759, 121.906),
+            (1.00, 247.934, 109.091),
+        ];
+        for (p, l, r) in table {
+            let (al, ar) = reel_speeds_deg_per_sec(p);
+            assert!((al - l).abs() < 0.01, "left p={p}: {al}");
+            assert!((ar - r).abs() < 0.01, "right p={p}: {ar}");
+        }
     }
 
     #[test]
-    fn reel_angle_completes_turn_per_gif_loop() {
-        assert_eq!(reel_angle_deg(Duration::ZERO), 0.0);
-        assert!((reel_angle_deg(Duration::from_millis(960)) - 180.0).abs() < 0.1);
-        assert!(reel_angle_deg(Duration::from_millis(1920)) < 0.1);
+    fn reel_speed_matches_real_cassette_rpm_at_empty_and_full_packs() {
+        let empty = rpm_of(reel_speed_deg_per_sec(SPOOL_R_MIN));
+        let full = rpm_of(reel_speed_deg_per_sec(SPOOL_R_MAX));
+        assert!((empty - 41.3).abs() < 0.2, "empty hub rpm {empty}");
+        assert!((full - 18.2).abs() < 0.2, "full pack rpm {full}");
+        // Drawn radii map linearly onto 11 mm .. 25 mm.
+        assert!((drawn_radius_to_mm(SPOOL_R_MIN) - 11.0).abs() < 1e-4);
+        assert!((drawn_radius_to_mm(SPOOL_R_MAX) - 25.0).abs() < 1e-4);
+        // Every pack radius spins within the real 18..41 rpm band.
+        for i in 0..=20 {
+            let (l, r) = reel_speeds_deg_per_sec(i as f32 / 20.0);
+            for w in [l, r] {
+                let rpm = rpm_of(w);
+                assert!((18.0..=41.5).contains(&rpm), "rpm {rpm} out of range");
+            }
+        }
+    }
+
+    #[test]
+    fn take_up_reel_is_fast_at_start_and_slow_at_end_supply_opposite() {
+        let (l0, r0) = reel_speeds_deg_per_sec(0.0);
+        let (l1, r1) = reel_speeds_deg_per_sec(1.0);
+        assert!(r0 > r1, "take-up (right) faster at p=0 than at p=1");
+        assert!(l1 > l0, "supply (left) faster at p=1 than at p=0");
+        // Extremes: fast/slow = real full / real hub radius (25/11).
+        let real_ratio = REAL_FULL_R_MM / REAL_HUB_R_MM;
+        assert!((r0 / l0 - real_ratio).abs() < 1e-3);
+        assert!((l1 / r1 - real_ratio).abs() < 1e-3);
+        // Midway both packs are equal, so both reels spin equally.
+        let (lm, rm) = reel_speeds_deg_per_sec(0.5);
+        assert!((lm - rm).abs() < 1e-3);
+        // Monotonic: right slows down, left speeds up as the track plays.
+        let mut prev = reel_speeds_deg_per_sec(0.0);
+        for i in 1..=50 {
+            let cur = reel_speeds_deg_per_sec(i as f32 / 50.0);
+            assert!(cur.1 < prev.1 && cur.0 > prev.0);
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn integrated_reel_angles_follow_pack_radii_and_playback_speed() {
+        let t0 = Instant::now();
+        // Start of the track: right (take-up) reel turns faster than the left (supply) reel.
+        let mut start = CassetteWidget::default();
+        start.advance_with_speed(Motion::Playing, t0, 1.0);
+        spin(&mut start, t0, 0, 1000, 0.0, 1.0);
+        let a = start.reel_angles();
+        assert!(a.right > a.left * 2.0, "start {a:?}");
+        assert!((a.right - reel_speeds_deg_per_sec(0.0).1).abs() < 0.5, "right after 1 s {a:?}");
+        assert!((a.left - reel_speeds_deg_per_sec(0.0).0).abs() < 0.5, "left after 1 s {a:?}");
+
+        // End of the track: left reel turns faster than the right reel.
+        let mut end = CassetteWidget::default();
+        end.advance_with_speed(Motion::Playing, t0, 1.0);
+        spin(&mut end, t0, 0, 1000, 1.0, 1.0);
+        let b = end.reel_angles();
+        assert!(b.left > b.right * 2.0, "end {b:?}");
+
+        // Playback speed scales both reels.
+        let mut half = CassetteWidget::default();
+        half.advance_with_speed(Motion::Playing, t0, 0.5);
+        spin(&mut half, t0, 0, 1000, 0.0, 0.5);
+        let h = half.reel_angles();
+        assert!((h.right * 2.0 - a.right).abs() < 0.5);
+        assert!((h.left * 2.0 - a.left).abs() < 0.5);
+
+        // Pause freezes both reels and the paused gap is not counted.
+        let mut pz = CassetteWidget::default();
+        pz.advance_with_speed(Motion::Playing, t0, 1.0);
+        spin(&mut pz, t0, 0, 500, 0.3, 1.0);
+        pz.advance_with_speed(Motion::Paused, t0 + Duration::from_millis(510), 1.0);
+        let frozen = pz.reel_angles();
+        pz.advance_with_speed(Motion::Paused, t0 + Duration::from_secs(9), 1.0);
+        assert_eq!(pz.reel_angles(), frozen);
+        pz.advance_with_speed(Motion::Playing, t0 + Duration::from_secs(10), 1.0);
+        assert_eq!(pz.reel_angles(), frozen);
+        pz.advance_with_speed(Motion::Playing, t0 + Duration::from_millis(10100), 1.0);
+        assert!(pz.reel_angles().left > frozen.left && pz.reel_angles().right > frozen.right);
+
+        // Stop resets both reels.
+        pz.advance_with_speed(Motion::Stopped, t0 + Duration::from_secs(11), 1.0);
+        assert_eq!(pz.reel_angles(), ReelAngles::default());
+    }
+
+    #[test]
+    fn reel_angles_stay_wrapped_and_each_reel_draws_with_its_own_angle() {
+        let t0 = Instant::now();
+        let mut w = CassetteWidget::default();
+        w.advance_with_speed(Motion::Playing, t0, 1.0);
+        spin(&mut w, t0, 0, 60_000, 0.0, 1.0);
+        let a = w.reel_angles();
+        assert!((0.0..360.0).contains(&a.left) && (0.0..360.0).contains(&a.right), "{a:?}");
+        for model in CassetteModel::ALL {
+            let same = cassette_vector::render_model_overlay_bgra(300, 195, 0.3, 20.0, 1, model, 0).2;
+            let pair = cassette_vector::render_model_overlay_bgra(300, 195, 0.3, ReelAngles { left: 20.0, right: 75.0 }, 1, model, 0).2;
+            assert_ne!(same, pair, "{model:?}: right reel must use its own angle");
+            let pair_l = cassette_vector::render_model_overlay_bgra(300, 195, 0.3, ReelAngles { left: 75.0, right: 20.0 }, 1, model, 0).2;
+            assert_ne!(same, pair_l, "{model:?}: left reel must use its own angle");
+        }
     }
 
     #[test]
@@ -2361,7 +2553,10 @@ pub struct TaskbarCassetteSnapshot {
     /// Reel-hub colour index. 0 = original white.
     pub hub: u8,
     pub progress: f32,
+    /// Left (supply) reel angle, degrees.
     pub reel_angle_deg: f32,
+    /// Right (take-up) reel angle, degrees.
+    pub reel_angle_right_deg: f32,
     pub playing: bool,
     pub has_track: bool,
     pub elapsed_secs: u64,
@@ -2381,6 +2576,7 @@ impl Default for TaskbarCassetteSnapshot {
             hub: 0,
             progress: 0.0,
             reel_angle_deg: 0.0,
+            reel_angle_right_deg: 0.0,
             playing: false,
             has_track: false,
             elapsed_secs: 0,
@@ -2408,6 +2604,66 @@ pub fn compute_thumbnail_size(max_w: u32, max_h: u32) -> (u32, u32) {
     (w.clamp(1, max_w), h.clamp(1, max_h))
 }
 
+
+/// Placement of an aspect-preserved cassette inside the exact canvas requested by DWM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbnailLayout {
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// DWM's HIWORD is the maximum width and LOWORD is the maximum height (per Microsoft's
+/// WM_DWMSENDICONICTHUMBNAIL documentation).
+pub fn decode_dwm_thumbnail_size(lparam: isize) -> Option<(u32, u32)> {
+    let bits = lparam as usize;
+    let w = ((bits >> 16) & 0xFFFF) as u32;
+    let h = (bits & 0xFFFF) as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+pub fn thumbnail_canvas_layout(max_w: u32, max_h: u32) -> Option<ThumbnailLayout> {
+    if max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let (w, h) = compute_thumbnail_size(max_w, max_h);
+    Some(ThumbnailLayout {
+        canvas_w: max_w,
+        canvas_h: max_h,
+        x: (max_w - w) / 2,
+        y: (max_h - h) / 2,
+        w,
+        h,
+    })
+}
+
+/// Places the rendered cassette, unchanged, on a transparent canvas of the requested size.
+pub fn center_thumbnail_on_canvas(layout: ThumbnailLayout, bgra: Vec<u8>) -> Option<Vec<u8>> {
+    let ThumbnailLayout { canvas_w, canvas_h, x, y, w, h } = layout;
+    if w == 0
+        || h == 0
+        || x as u64 + w as u64 > canvas_w as u64
+        || y as u64 + h as u64 > canvas_h as u64
+        || bgra.len() as u64 != w as u64 * h as u64 * 4
+    {
+        return None;
+    }
+    if canvas_w == w && canvas_h == h {
+        return Some(bgra);
+    }
+    let len = usize::try_from(canvas_w as u64 * canvas_h as u64 * 4).ok()?;
+    let mut canvas = vec![0u8; len];
+    let row_len = w as usize * 4;
+    for row in 0..h as usize {
+        let src = row * row_len;
+        let dst = ((row + y as usize) * canvas_w as usize + x as usize) * 4;
+        canvas[dst..dst + row_len].copy_from_slice(&bgra[src..src + row_len]);
+    }
+    Some(canvas)
+}
 
 /// Returns true if the string contains Arabic, Persian, or Hebrew (RTL) characters.
 pub fn contains_rtl(s: &str) -> bool {
@@ -2517,7 +2773,7 @@ impl CassetteThumbnailCache {
         }
 
         let mut out = self.base_bgra.clone();
-        cassette_vector::composite_model_overlay_bgra(&mut out, tw, th, snap.progress.clamp(0.0, 1.0), snap.reel_angle_deg, snap.tape, snap.model, snap.hub);
+        cassette_vector::composite_model_overlay_bgra(&mut out, tw, th, snap.progress.clamp(0.0, 1.0), ReelAngles { left: snap.reel_angle_deg, right: snap.reel_angle_right_deg }, snap.tape, snap.model, snap.hub);
         draw_thumbnail_progress_bar(&mut out, tw, th, snap.progress.clamp(0.0, 1.0));
         let time_str = format_thumbnail_time(snap.has_track, snap.elapsed_secs, snap.total_secs);
         draw_thumbnail_time_badge(&mut out, tw, th, &time_str);
@@ -2782,6 +3038,70 @@ mod taskbar_thumbnail_tests {
     }
 
     #[test]
+    fn dwm_thumbnail_lparam_decodes_high_word_as_width() {
+        // Microsoft: HIWORD = maximum x-coordinate, LOWORD = maximum y-coordinate.
+        let packed = ((320usize << 16) | 180usize) as isize;
+        assert_eq!(decode_dwm_thumbnail_size(packed), Some((320, 180)));
+        let portrait = ((180usize << 16) | 320usize) as isize;
+        assert_eq!(decode_dwm_thumbnail_size(portrait), Some((180, 320)));
+        assert_eq!(decode_dwm_thumbnail_size(-1), Some((65535, 65535)));
+        assert_eq!(decode_dwm_thumbnail_size(0), None);
+        assert_eq!(decode_dwm_thumbnail_size(180), None);
+        assert_eq!(decode_dwm_thumbnail_size(320 << 16), None);
+        assert_eq!(thumbnail_canvas_layout(0, 180), None);
+        assert_eq!(thumbnail_canvas_layout(320, 0), None);
+    }
+
+    #[test]
+    fn thumbnail_canvas_fits_and_centres_cassette_without_stretching() {
+        let mut sizes = vec![(320, 180), (200, 119), (200, 130), (400, 400), (640, 200), (1, 1), (1, 900), (900, 1), (978, 636), (65535, 65535)];
+        for w in (2..1000).step_by(37) {
+            for h in (2..700).step_by(41) {
+                sizes.push((w, h));
+            }
+        }
+        let aspect = SRC_SIZE.0 as f64 / SRC_SIZE.1 as f64;
+        for (max_w, max_h) in sizes {
+            let l = thumbnail_canvas_layout(max_w, max_h).unwrap();
+            assert_eq!((l.canvas_w, l.canvas_h), (max_w, max_h));
+            assert!(l.w >= 1 && l.h >= 1);
+            assert!(l.x + l.w <= max_w && l.y + l.h <= max_h, "{l:?}");
+            let right = max_w - (l.x + l.w);
+            let bottom = max_h - (l.y + l.h);
+            assert!(right - l.x <= 1 && bottom - l.y <= 1, "{l:?}");
+            assert!(l.w == max_w || l.h == max_h, "must use the available space: {l:?}");
+            let err_w = (l.w as f64 - l.h as f64 * aspect).abs();
+            let err_h = (l.h as f64 - l.w as f64 / aspect).abs();
+            assert!(err_w <= 1.0 || err_h <= 1.0 || (l.w == 1 || l.h == 1), "{l:?}");
+        }
+        let wide = thumbnail_canvas_layout(400, 130).unwrap();
+        assert_eq!((wide.h, wide.y), (130, 0));
+        assert!(wide.x > 0);
+        let tall = thumbnail_canvas_layout(200, 300).unwrap();
+        assert_eq!((tall.w, tall.x), (200, 0));
+        assert!(tall.y > 0);
+    }
+
+    #[test]
+    fn thumbnail_canvas_keeps_cassette_pixels_and_transparent_padding() {
+        for (max_w, max_h) in [(400, 130), (200, 300), (978, 636), (320, 180)] {
+            let l = thumbnail_canvas_layout(max_w, max_h).unwrap();
+            let px = [10u8, 20, 30, 40];
+            let src = px.repeat((l.w * l.h) as usize);
+            let canvas = center_thumbnail_on_canvas(l, src.clone()).unwrap();
+            assert_eq!(canvas.len(), (max_w * max_h * 4) as usize);
+            for y in 0..max_h {
+                for x in 0..max_w {
+                    let i = ((y * max_w + x) * 4) as usize;
+                    let inside = x >= l.x && x < l.x + l.w && y >= l.y && y < l.y + l.h;
+                    assert_eq!(&canvas[i..i + 4], if inside { &px[..] } else { &[0u8; 4][..] });
+                }
+            }
+            assert!(center_thumbnail_on_canvas(l, vec![0; 3]).is_none());
+        }
+    }
+
+    #[test]
     fn format_thumbnail_time_handles_stopped_streaming_and_normal() {
         assert_eq!(format_thumbnail_time(false, 12, 200), "--:-- / --:--");
         assert_eq!(format_thumbnail_time(true, 65, 0), "01:05 / --:--");
@@ -2802,6 +3122,7 @@ mod taskbar_thumbnail_tests {
             hub: 0,
             progress: 0.35,
             reel_angle_deg: 0.0,
+            reel_angle_right_deg: 0.0,
             playing: true,
             has_track: true,
             elapsed_secs: 63,
@@ -3262,6 +3583,120 @@ mod cassette_model_tests {
                 let img = image::RgbaImage::from_raw(w, h, rgba).unwrap();
                 img.save(dir.join(format!("{:?}-{shell_ix}.png", model))).unwrap();
             }
+        }
+    }
+    /// Label fills / stripes / badges of each Windows model in source px (x0, y0, x1, y1),
+    /// mirroring the drawing code in cassette_vector.rs / cassette_models.rs. The shared traced
+    /// label outline spans y 66..433 on every model that paints the whole label area.
+    fn label_regions(model: CassetteModel) -> Vec<(f32, f32, f32, f32)> {
+        const OUTLINE: (f32, f32, f32, f32) = (68.0, 66.0, 912.0, 433.0);
+        match model {
+            // Cream upper strip + coloured lower band fill the whole label outline.
+            CassetteModel::Classic => vec![OUTLINE],
+            CassetteModel::ClearSmoke => vec![OUTLINE], // top strip + gold D-60 / NORMAL POSITION / A markings on the lower label band
+            CassetteModel::GoldReel => vec![(68.0, 66.0, 912.0, 194.0)],
+            // Terracotta top band + cream lower band fill the whole label outline.
+            CassetteModel::SvemaVintage => vec![OUTLINE],
+            // Cream label incl. tricolor stripes and the lower-left concentric-square badge.
+            CassetteModel::TricolorC60 => vec![OUTLINE],
+            CassetteModel::ChromeChevron => vec![(68.0, 64.0, 912.0, 186.0)],
+            // White top strip + light lower band (inside the outline, above the trapezoid).
+            CassetteModel::OvalWindow => vec![OUTLINE],
+            // White top writing panel + white lower band (inside the outline, above the trapezoid).
+            CassetteModel::MetalSunburst => vec![OUTLINE],
+        }
+    }
+
+    /// Bottom trapezoid outline (source px), including its 10 px border (~5 px outside the path).
+    fn in_trapezoid_region(x: f32, y: f32) -> bool {
+        let border = 5.0;
+        let (top_y, bot_y) = (451.0 - border, 626.5 + border);
+        if y < top_y || y > bot_y {
+            return false;
+        }
+        let t = ((y - 451.0) / (626.5 - 451.0)).clamp(0.0, 1.0);
+        let left = 214.0 + (166.0 - 214.0) * t - border;
+        let right = 764.0 + (816.0 - 764.0) * t + border;
+        x >= left && x <= right
+    }
+
+    fn rect_hits_trapezoid(r: (f32, f32, f32, f32)) -> bool {
+        let (x0, y0, x1, y1) = r;
+        let mut y = y0;
+        while y <= y1 {
+            let mut x = x0;
+            while x <= x1 {
+                if in_trapezoid_region(x, y) {
+                    return true;
+                }
+                x += 1.0;
+            }
+            if in_trapezoid_region(x1, y) {
+                return true;
+            }
+            y += 1.0;
+        }
+        false
+    }
+
+    #[test]
+    fn no_label_fill_stripe_badge_or_text_overlaps_the_bottom_trapezoid() {
+        let full = Rect { x: 0.0, y: 0.0, w: SRC_SIZE.0, h: SRC_SIZE.1 };
+        for model in CassetteModel::ALL {
+            for r in label_regions(model) {
+                assert!(!rect_hits_trapezoid(r), "{model:?} label region {r:?} overlaps the bottom trapezoid");
+                assert!(r.3 <= 446.0 - 8.0, "{model:?} label bottom {} leaves no clean gap above the trapezoid", r.3);
+            }
+            for has_cover in [false, true] {
+                for line in 0..2 {
+                    let a = label_line_rect_for(full, line, has_cover);
+                    assert!(!rect_hits_trapezoid((a.x, a.y, a.x + a.w, a.y + a.h)), "{model:?} text line {line}");
+                    let f = floating_label_line_rect(full, line, has_cover);
+                    assert!(!rect_hits_trapezoid((f.x, f.y, f.x + f.w, f.y + f.h)), "{model:?} floating text line {line}");
+                }
+                if has_cover {
+                    let c = label_cover_rect(full);
+                    assert!(!rect_hits_trapezoid((c.x, c.y, c.x + c.w, c.y + c.h)), "{model:?} cover");
+                }
+            }
+        }
+        // Sanity: a strip like the old Android METAL_SUNBURST bottom label is detected.
+        assert!(rect_hits_trapezoid((64.0, 470.0, 914.0, 592.0)));
+    }
+    /// Cross-platform parity table: hash, shell, label hue slot, label tone, tape, model, hub.
+    /// The identical table is asserted by the Android test CassetteLookParityTest.
+    #[test]
+    fn cross_platform_look_parity_table() {
+        const TABLE: [(u64, [u8; 6]); 14] = [
+            (0x29D10E8F84DF6F60, [0, 3, 3, 4, 3, 0]), // song_0.mp3
+            (0xE402B51C3D9F9518, [24, 1, 3, 5, 3, 4]), // song_1.mp3
+            (0x709500EFD4ACA483, [3, 4, 0, 2, 4, 1]), // song_2.mp3
+            (0xEF77B4EBCA8649E3, [3, 9, 2, 0, 6, 1]), // Bohemian Rhapsody.mp3
+            (0x24AE834336ADED4D, [13, 29, 1, 2, 7, 7]),
+            (0xD71B888753A75285, [5, 2, 3, 1, 0, 1]), // track.wav
+            (0x43F73561741536A7, [7, 22, 1, 0, 5, 3]), // a.mp3
+            (0x0000000000000000, [0, 0, 0, 0, 0, 6]),
+            (0x0000000000000001, [1, 0, 0, 0, 7, 7]),
+            (0xFFFFFFFFFFFFFFFF, [31, 3, 3, 5, 2, 2]),
+            (0x0123456789ABCDEF, [15, 25, 3, 5, 7, 2]),
+            (0xFEDCBA9876543210, [16, 14, 0, 0, 4, 7]),
+            (0x8000000000000000, [0, 20, 0, 8, 1, 4]),
+            (0xDEADBEEFCAFEBABE, [30, 26, 2, 6, 6, 6]),
+        ];
+        assert_eq!(track_color_hash("song_0.mp3"), 0x29D10E8F84DF6F60);
+        assert_eq!(track_color_hash("song_1.mp3"), 0xE402B51C3D9F9518);
+        assert_eq!(track_color_hash("song_2.mp3"), 0x709500EFD4ACA483);
+        assert_eq!(track_color_hash("Bohemian Rhapsody.mp3"), 0xEF77B4EBCA8649E3);
+        assert_eq!(track_color_hash("track.wav"), 0xD71B888753A75285);
+        assert_eq!(track_color_hash("a.mp3"), 0x43F73561741536A7);
+        for (h, want) in TABLE {
+            let look = look_for_hash(h);
+            assert_eq!(look.shell.index() as u8, want[0], "shell {h:016x}");
+            assert_eq!(((h >> 8) % 36) as u8, want[1], "label hue slot {h:016x}");
+            assert_eq!(look.label.unwrap().tone, want[2], "tone {h:016x}");
+            assert_eq!(look.tape, want[3], "tape {h:016x}");
+            assert_eq!(look.model.index(), want[4], "model {h:016x}");
+            assert_eq!(look.hub, want[5], "hub {h:016x}");
         }
     }
 }

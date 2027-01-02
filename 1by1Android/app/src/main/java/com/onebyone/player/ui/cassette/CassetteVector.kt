@@ -287,7 +287,7 @@ object CassetteVector {
      * Draws the whole cassette in source coordinates (the caller sets up translation / scale).
      * [angleDeg] rotates the reels clockwise.
      */
-    fun draw(canvas: Canvas, style: CassetteStyle, progress: Float, angleDeg: Float, shadow: Boolean) {
+    fun draw(canvas: Canvas, style: CassetteStyle, progress: Float, angleDeg: ReelAngles, shadow: Boolean) {
         if (style.shellStyle != CassetteShellStyle.CLASSIC) {
             CassetteShellVariants.draw(canvas, style, progress, angleDeg, shadow)
             return
@@ -379,8 +379,8 @@ object CassetteVector {
         // Delicate 6-tooth white reels with dark inner contour. Both layers are hollow
         // (ring + 6 teeth), so the spindle centre (r < 24.5) stays transparent.
         currentHubRgb = hubRgb(style.hash)
-        drawReel(canvas, CassetteModel.REEL_LEFT, angleDeg)
-        drawReel(canvas, CassetteModel.REEL_RIGHT, angleDeg)
+        drawReel(canvas, CassetteModel.REEL_LEFT, angleDeg.left)
+        drawReel(canvas, CassetteModel.REEL_RIGHT, angleDeg.right)
 
         // Crisp dark-tinted outlines framing the reel cutouts and central viewing cavity.
         val (lx, ly) = CassetteModel.REEL_LEFT
@@ -510,7 +510,7 @@ object CassetteVector {
 
     /** 8 retro hub colours: White, Cream, Sky Blue, Yellow, Orange, Bright Red, Bright Green, Lilac. */
     val HUB_PALETTE: Array<IntArray> = arrayOf(
-        intArrayOf(242, 244, 248),
+        intArrayOf(242, 241, 229),
         intArrayOf(245, 233, 200),
         intArrayOf(124, 203, 255),
         intArrayOf(255, 216, 77),
@@ -520,9 +520,13 @@ object CassetteVector {
         intArrayOf(199, 155, 255),
     )
 
-    /** Deterministic hub colour from independent hash bits 48..50; White when there is no track hash. */
+    /** Deterministic hub colour, same as Windows `hub_for_hash`: bits 40.. of
+     *  `splitmix64_finalize(h xor 0xA5C391E74B206D11)`; White when there is no track hash. */
+    fun hubIndex(hash: ULong): Int =
+        ((TrackColorHash.splitMix64(hash xor 0xA5C391E74B206D11uL) shr 40) % 8uL).toInt()
+
     fun hubRgb(hash: ULong?): IntArray =
-        if (hash == null) HUB_PALETTE[0] else HUB_PALETTE[((hash shr 48) and 7uL).toInt()]
+        if (hash == null) HUB_PALETTE[0] else HUB_PALETTE[hubIndex(hash)]
     internal fun drawTrapezoidForStyle(canvas: Canvas, base: IntArray, border: IntArray) = drawTrapezoid(canvas, base, border)
     internal fun drawScrewForStyle(canvas: Canvas, cx: Float, cy: Float, border: IntArray) = drawScrew(canvas, cx, cy, border)
     private fun drawReel(canvas: Canvas, center: Pair<Float, Float>, angleDeg: Float) {

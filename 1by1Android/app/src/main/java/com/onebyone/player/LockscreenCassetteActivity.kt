@@ -324,13 +324,13 @@ private fun LockscreenCassetteContent(
         else -> CassetteMotion.Stopped
     }
     val cassetteRes = rememberCassetteResources(currentTrack)
-    val reelAngle = rememberReelAngle(cassetteMotion, playback.speed)
     val progress = CassetteModel.progress(
         positionMs = playback.positionMs,
         durationMs = playback.durationMs,
         seekPreview = seekPreviewFraction,
         stopped = cassetteMotion == CassetteMotion.Stopped,
     )
+    val reelAngle = rememberReelAngle(cassetteMotion, playback.speed) { progress }
 
     var trackTags by remember { mutableStateOf<TrackDetails?>(null) }
     LaunchedEffect(currentTrack?.uri) {

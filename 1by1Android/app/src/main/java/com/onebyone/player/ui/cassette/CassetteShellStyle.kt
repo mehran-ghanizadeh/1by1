@@ -16,20 +16,22 @@ enum class CassetteShellStyle {
     METAL_SUNBURST,
     ;
 
-    /** METAL_SUNBURST writes the track title on its white bottom strip; every other model uses the top label. */
-    val labelAtBottom: Boolean get() = this == METAL_SUNBURST
 
     companion object {
         val ALL: List<CassetteShellStyle> = entries.toList()
         const val COUNT = 8
 
         /**
-         * Bits 40..42 of the (SplitMix64-finalised) content hash. Colour indices use bits 0..4 (shell),
+         * Same derivation as Windows `model_for_hash`: bits 32.. of a re-mixed copy of the content hash,
+         * `splitmix64_finalize(h xor 0xD1B54A32D192ED03)`. Colour indices use bits 0..4 (shell),
          * 8..13 (label hue), 16..17 (tone) and 24..27 (tape), so the model varies independently.
          */
         fun fromHash(hash: ULong?): CassetteShellStyle {
             if (hash == null) return CLASSIC
-            return entries[((hash shr 40) % COUNT.toULong()).toInt()]
+            val mixed = TrackColorHash.splitMix64(hash xor MODEL_REMIX_XOR)
+            return entries[((mixed shr 32) % COUNT.toULong()).toInt()]
         }
+
+        const val MODEL_REMIX_XOR: ULong = 0xD1B54A32D192ED03uL
     }
 }

@@ -29,9 +29,9 @@ class ScrollAndDancerLayoutTest {
         assertFalse("MainScreen must not read positionMs directly", body.contains("playback.positionMs"))
         assertFalse("MainScreen must not read the playback value directly", body.contains("playback."))
         // Reel angle is held as State and only read through draw-phase lambdas.
-        assertTrue(main.contains("rememberReelAngleState(cassetteMotion, playbackSpeed)"))
+        assertTrue(main.contains("rememberReelAngleState(cassetteMotion, playbackSpeed, cassetteProgressProvider)"))
         assertFalse(main.contains("val reelAngle = rememberReelAngle("))
-        assertTrue(main.contains("val reelAngleProvider: () -> Float = { reelAngleState.value }"))
+        assertTrue(main.contains("val reelAngleProvider: () -> ReelAngles = { reelAngleState.value }"))
         assertTrue(main.contains("progress = cassetteProgressProvider"))
         assertTrue(main.contains("angleDeg = reelAngleProvider"))
     }
@@ -51,7 +51,7 @@ class ScrollAndDancerLayoutTest {
         val view = src("ui/cassette/CassetteView.kt")
         assertTrue(view.contains("fun rememberReelAngleState("))
         assertTrue(view.contains("progress: () -> Float"))
-        assertTrue(view.contains("angleDeg: () -> Float"))
+        assertTrue(view.contains("angleDeg: () -> ReelAngles"))
         assertTrue(view.contains("drawCassette(res, progress(), angleDeg(), shadow = showShadow)"))
     }
 
